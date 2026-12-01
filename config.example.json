@@ -1,0 +1,31 @@
+{
+  "refresh_seconds": 30,
+  "hosts": [
+    {
+      "id": "atlas",
+      "name": "atlas",
+      "role": "Compute",
+      "local": true,
+      "collector": {
+        "scopes": ["system", "user"],
+        "backup_pattern": "backup|restic|offsite|rclone"
+      }
+    },
+    {
+      "id": "vault",
+      "name": "vault",
+      "role": "Storage",
+      "ssh": "monitor@vault.example",
+      "collector": {
+        "scopes": ["system"],
+        "backup_artifacts": [
+          {
+            "name": "Nightly archive",
+            "path": "/srv/backups/latest.tar.zst",
+            "max_age_hours": 36
+          }
+        ]
+      }
+    }
+  ]
+}
