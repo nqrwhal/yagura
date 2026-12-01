@@ -1,0 +1,16 @@
+[Unit]
+Description=Yagura read-only homelab dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/yagura
+ExecStart=/usr/bin/python3 -m homelab.server --config %h/.config/yagura/config.json --port 8787
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target
