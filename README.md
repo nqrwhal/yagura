@@ -26,13 +26,13 @@ docker run --rm -p 127.0.0.1:8787:8787 yagura
 
 ## What it shows
 
-| View | Data |
-| --- | --- |
-| Overview | Host reachability, load, memory, failed services, capacity warnings |
-| Services | All loaded system/user services and all Docker containers; search, filter, details |
-| Schedules | Systemd timer last/next activations and active user/system cron entries |
-| Backups | Matching systemd unit results and optional backup artifact recency |
-| Storage | Mounted filesystem usage, available space, and warnings at 85% |
+| View      | Data                                                                               |
+| --------- | ---------------------------------------------------------------------------------- |
+| Overview  | Host reachability, load, memory, failed services, capacity warnings                |
+| Services  | All loaded system/user services and all Docker containers; search, filter, details |
+| Schedules | Systemd timer last/next activations and active user/system cron entries            |
+| Backups   | Matching systemd unit results and optional backup artifact recency                 |
+| Storage   | Mounted filesystem usage, available space, and warnings at 85%                     |
 
 Click a host or inventory row for details. Runtime diagnostics include selected
 systemd result/exit codes, restart counters, timestamps, dependencies, and Docker
@@ -93,9 +93,14 @@ unlocks, prunes, starts, or modifies a backup repository.
 For measured storage, map systemd unit names in `collector.backups`:
 
 ```json
-{"backups": {"example-backup.service": {
-  "storage_paths": ["/path/to/backup"], "storage_label": "Replica"
-}}}
+{
+  "backups": {
+    "example-backup.service": {
+      "storage_paths": ["/path/to/backup"],
+      "storage_label": "Replica"
+    }
+  }
+}
 ```
 
 Configured paths are measured with `du -sk` every 15 minutes. A size is the
@@ -167,7 +172,10 @@ not in annotations (annotations are included in inventory responses):
       "root": "/srv/worker",
       "entrypoints": ["README.md", "src/main.ts"]
     },
-    "container:worker": {"root": "/srv/worker", "entrypoints": ["src/main.ts"]}
+    "container:worker": {
+      "root": "/srv/worker",
+      "entrypoints": ["src/main.ts"]
+    }
   },
   "source_roots": ["/srv/another-reviewed-repo"]
 }

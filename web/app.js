@@ -865,7 +865,8 @@ async function submitAsk(message, implicit = false) {
         summary.textContent = source.label;
         summary.title = date(source.observedAt);
         code.textContent = source.excerpt.lines
-          .map((line) => `${line.number}  ${line.text}`).join("\n");
+          .map((line) => `${line.number}  ${line.text}`)
+          .join("\n");
         pre.append(code);
         details.append(summary, pre);
         sources.append(details);
