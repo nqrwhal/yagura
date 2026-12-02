@@ -69,9 +69,9 @@ class Ask:
         try:
             request = Request(endpoint, data=json.dumps({"selection": selection, "message": message, "sessionId": session}).encode(),
                               headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ[config.get("token_env", "YAGURA_ASK_TOKEN")]})
-            with build_opener(NoRedirect).open(request, timeout=65) as response:
-                payload = response.read(64_001)
-            if len(payload) > 64_000:
+            with build_opener(NoRedirect).open(request, timeout=125) as response:
+                payload = response.read(512_001)
+            if len(payload) > 512_000:
                 raise ValueError("Oversized answer")
             return json.loads(payload)
         except HTTPError as error:

@@ -26,13 +26,13 @@ docker run --rm -p 127.0.0.1:8787:8787 yagura
 
 ## What it shows
 
-| View | Data |
-| --- | --- |
-| Overview | Host reachability, load, memory, failed services, capacity warnings |
-| Services | All loaded system/user services and all Docker containers; search, filter, details |
-| Schedules | Systemd timer last/next activations and active user/system cron entries |
-| Backups | Matching systemd unit results and optional backup artifact recency |
-| Storage | Mounted filesystem usage, available space, and warnings at 85% |
+| View      | Data                                                                               |
+| --------- | ---------------------------------------------------------------------------------- |
+| Overview  | Host reachability, load, memory, failed services, capacity warnings                |
+| Services  | All loaded system/user services and all Docker containers; search, filter, details |
+| Schedules | Systemd timer last/next activations and active user/system cron entries            |
+| Backups   | Matching systemd unit results and optional backup artifact recency                 |
+| Storage   | Mounted filesystem usage, available space, and warnings at 85%                     |
 
 Click a host or inventory row for details. Runtime diagnostics include selected
 systemd result/exit codes, restart counters, timestamps, dependencies, and Docker
@@ -93,9 +93,14 @@ unlocks, prunes, starts, or modifies a backup repository.
 For measured storage, map systemd unit names in `collector.backups`:
 
 ```json
-{"backups": {"example-backup.service": {
-  "storage_paths": ["/path/to/backup"], "storage_label": "Replica"
-}}}
+{
+  "backups": {
+    "example-backup.service": {
+      "storage_paths": ["/path/to/backup"],
+      "storage_label": "Replica"
+    }
+  }
+}
 ```
 
 Configured paths are measured with `du -sk` every 15 minutes. A size is the
@@ -148,11 +153,59 @@ service cancels the browser request and reopening starts a new conversation;
 in-flight backend work is bounded by its deadline. No Ask history is written to
 the Yagura database. Keep the deployment behind its existing private access layer.
 
-The agent shares sanitized selected-service telemetry and private context notes
-with the configured model only when asked. It has no action tools. Free-text
-notes and questions still need care: pattern redaction cannot identify every
+The agent shares sanitized selected-service telemetry, source, unit configuration,
+recent logs and private context notes with the configured model only when asked.
+It has no action tools. Free-text source, logs, notes and questions still need care:
+pattern redaction cannot identify every
 possible secret. Answers are plain text; model-supplied HTML and URLs are never
 rendered as markup or links. Freshness comes from telemetry, not model claims.
+
+### Source evidence
+
+Source is opt-in per host. Put explicit service mappings in the **private** config,
+not in annotations (annotations are included in inventory responses):
+
+```json
+{
+  "source_mappings": {
+    "user:worker.service": {
+      "root": "/srv/worker",
+      "entrypoints": ["README.md", "src/main.ts"]
+    },
+    "container:worker": {
+      "root": "/srv/worker",
+      "entrypoints": ["src/main.ts"]
+    }
+  },
+  "source_roots": ["/srv/another-reviewed-repo"]
+}
+```
+
+`source_mappings` keys are exact `scope:name` inventory identities. Alternatively,
+`source_roots` approves repositories for discovery from a systemd WorkingDirectory
+or Docker Compose working-directory label. No match means no source access; there
+is no home-directory scan or fallback to arbitrary paths. For remote hosts the same
+standalone reader runs over the existing strict SSH connection, on that host.
+
+`GET /api/evidence?host=atlas&category=services&name=worker.service&scope=user&action=context`
+reads a compact entrypoint bundle, redacted unit and selected journal/container tail.
+Actions `tree`, `read` (`path`, optional `start`), `search` (`query`, literal, not regex)
+and `logs` are read-only. Selection must exist in the current host inventory. Ask's
+sidecar still mounts only the dashboard socket, **not the host filesystem**.
+
+Source reads reject traversal, symlink components, hardlinks, non-regular files,
+hidden/secret/data/dependency directories, environment files and non-source formats.
+Windows are at most 100 lines/10,000 characters; files at most 256 KB, catalogs 400
+files/2,000 directory entries, searches 1 MB/eight excerpts. Process reads bound both
+time and pipe bytes. Unit environment and launch arguments are omitted. Reviewed
+repositories must not contain unrecognized embedded credentials: redaction is
+defense in depth, not a substitute for choosing appropriate roots.
+
+Citations carry server-created IDs and redacted file/line excerpts, expandable in
+Ask without external URLs. They include observation time and source modification
+time; a mapped checkout is not proof of the running build. Old/offline telemetry
+stays old even when a source file was read now. Unmapped or unreadable sources and
+unavailable logs are explicitly reported rather than inferred from service names.
 
 ## Run continuously
 

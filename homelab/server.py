@@ -22,6 +22,7 @@ from .collector import collect, diagnostics, usage
 from .demo import snapshot as demo_snapshot
 from .history import History
 from .ask import Ask, AskError
+from .evidence import inspect_evidence
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = logging.getLogger("yagura")
@@ -34,7 +35,7 @@ def collect_host(host, operation="snapshot", request=None):
         if request:
             options.update(request)
         if host.get("local"):
-            data = diagnostics(options) if operation == "detail" else usage(options) if operation == "usage" else collect(options)
+            data = inspect_evidence(options) if operation == "evidence" else diagnostics(options) if operation == "detail" else usage(options) if operation == "usage" else collect(options)
         else:
             target = host["ssh"]
             if target.startswith("-") or not target or any(c.isspace() for c in target):
@@ -44,8 +45,8 @@ def collect_host(host, operation="snapshot", request=None):
             remote = "python3 - " + shlex.quote(encoded)
             result = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                                      "-o", "StrictHostKeyChecking=yes", target, remote],
-                                    input=(ROOT / "homelab/collector.py").read_text(),
-                                    capture_output=True, text=True, timeout=90)
+                                    input=(ROOT / ("homelab/evidence.py" if operation == "evidence" else "homelab/collector.py")).read_text(),
+                                    capture_output=True, text=True, timeout=20 if operation == "evidence" else 90)
             if result.returncode:
                 raise RuntimeError("SSH collection failed")
             data = json.loads(result.stdout)
@@ -143,6 +144,31 @@ class Store:
                 result["diagnostics"] = {"error": "Busy. Retry shortly."}
         return result
 
+    def evidence(self, query):
+        keys = {"host", "category", "name", "scope", "action", "path", "start", "query"}
+        if set(query) - keys or any(len(v) != 1 or len(v[0]) > 240 for v in query.values()):
+            return None
+        params = {k: v[0] for k, v in query.items()}
+        if params.get("category") != "services" or params.get("action", "context") not in ("context", "tree", "read", "search", "logs"):
+            return None
+        with self.lock:
+            host = next((h for h in self.value["hosts"] if h["id"] == params.get("host")), None)
+            item = next((s for s in host["services"] if s["name"] == params.get("name") and s.get("scope", "") == params.get("scope", "")), None) if host else None
+        if item is None:
+            return None
+        if self.demo or not host["online"]:
+            return {"available": False, "entries": [], "files": [], "warnings": ["Live source evidence is unavailable"]}
+        configured = next(h for h in self.config["hosts"] if h["id"] == host["id"])
+        options = {**params, "kind": item.get("kind", "systemd"),
+                   "mapping": configured.get("source_mappings", {}).get(item.get("scope", "") + ":" + item["name"]),
+                   "source_roots": configured.get("source_roots", [])}
+        if not self.detail_slots.acquire(blocking=False):
+            return {"error": "Busy. Retry shortly."}
+        try:
+            return collect_host(configured, "evidence", options)
+        finally:
+            self.detail_slots.release()
+
     def loop(self):
         while True:
             try:
@@ -219,8 +245,9 @@ def handler_for(store):
 
         def do_GET(self):
             path = urlsplit(self.path).path
-            if path == "/api/detail":
-                data = store.detail(parse_qs(urlsplit(self.path).query))
+            if path in ("/api/detail", "/api/evidence"):
+                query = parse_qs(urlsplit(self.path).query)
+                data = store.evidence(query) if path == "/api/evidence" else store.detail(query)
                 if data is None:
                     self.send_error(404)
                     return
