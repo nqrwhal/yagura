@@ -827,7 +827,7 @@ async function submitAsk(message, implicit = false) {
       }),
       signal: AbortSignal.any([
         state.controller.signal,
-        AbortSignal.timeout(70000),
+        AbortSignal.timeout(130000),
       ]),
     });
     const result = await response.json();
@@ -855,6 +855,22 @@ async function submitAsk(message, implicit = false) {
     const sources = document.createElement("div");
     sources.className = "ask-sources";
     for (const source of result.sources || []) {
+      if (source.view === "source" && source.excerpt?.lines?.length) {
+        const details = document.createElement("details"),
+          summary = document.createElement("summary"),
+          pre = document.createElement("pre"),
+          code = document.createElement("code");
+        details.className = "ask-evidence";
+        summary.className = "ask-source";
+        summary.textContent = source.label;
+        summary.title = date(source.observedAt);
+        code.textContent = source.excerpt.lines
+          .map((line) => `${line.number}  ${line.text}`).join("\n");
+        pre.append(code);
+        details.append(summary, pre);
+        sources.append(details);
+        continue;
+      }
       if (!["summary", "runtime", "history"].includes(source.view)) continue;
       const button = document.createElement("button");
       button.className = "ask-source";
