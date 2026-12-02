@@ -5,6 +5,9 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+from http.cookies import SimpleCookie, CookieError
+import secrets
+import re
 from pathlib import Path
 import shlex
 import socket
@@ -18,6 +21,7 @@ from urllib.parse import urlsplit, parse_qs
 from .collector import collect, diagnostics, usage
 from .demo import snapshot as demo_snapshot
 from .history import History
+from .ask import Ask, AskError
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = logging.getLogger("yagura")
@@ -63,6 +67,7 @@ class Store:
         self.usage = {}
         self.usage_at = 0
         self.detail_slots = threading.BoundedSemaphore(4)
+        self.ask = Ask(self)
         self.value = {"demo": demo, "updatedAt": None, "refreshSeconds": config.get("refresh_seconds", 30),
                       "hosts": [{"id": h["id"], "name": h.get("name", h["id"]), "role": h.get("role", "Linux host"),
                                  "online": False, "error": "First collection in progress", "services": [], "schedules": [], "disks": [], "backups": [], "warnings": []}
@@ -151,6 +156,7 @@ class Store:
         with self.lock:
             value = dict(self.value)
         value["branding"] = {**json.loads((ROOT / "branding.json").read_text()), **self.config.get("branding", {})}
+        value["ask"] = {"enabled": self.ask.enabled, "demo": self.demo}
         return json.dumps(value).encode()
 
 
@@ -164,7 +170,49 @@ def handler_for(store):
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
             self.send_header("Cache-Control", "no-store")
+            if urlsplit(self.path).path in ("/", "/index.html", "/api/snapshot") and not self.viewer():
+                self.send_header("Set-Cookie", "yagura_viewer=" + secrets.token_hex(32) + "; HttpOnly; SameSite=Strict; Path=/")
             super().end_headers()
+
+        def viewer(self):
+            cookie = SimpleCookie()
+            try:
+                cookie.load(self.headers.get("Cookie", ""))
+                value = cookie["yagura_viewer"].value
+                return value if re.fullmatch(r"[a-f0-9]{64}", value) else None
+            except (KeyError, ValueError, CookieError):
+                return None
+
+        def do_POST(self):
+            if self.path != "/api/ask":
+                self.send_error(501)
+                return
+            status, data = 200, None
+            try:
+                origin = urlsplit(self.headers.get("Origin", ""))
+                if (origin.scheme not in ("http", "https") or origin.netloc != self.headers.get("Host")
+                        or origin.path not in ("", "/") or origin.query or origin.fragment
+                        or self.headers.get("X-Yagura-Ask") != "1" or not self.viewer()
+                        or self.headers.get("Sec-Fetch-Site") == "cross-site"):
+                    raise AskError(403, "Reload before asking")
+                if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
+                    raise AskError(415, "JSON is required")
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 12_000:
+                    raise AskError(413, "Question is too large")
+                self.connection.settimeout(5)
+                body = json.loads(self.rfile.read(length))
+                data = store.ask.reply(body, self.viewer())
+            except AskError as error:
+                status, data = error.status, {"error": error.message}
+            except (ValueError, OSError):
+                status, data = 400, {"error": "Invalid question"}
+            payload = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def address_string(self):
             return self.client_address[0] if isinstance(self.client_address, tuple) else "local"
