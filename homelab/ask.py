@@ -50,7 +50,8 @@ class Ask:
         if item is None:
             raise AskError(404, "Service is not in the current inventory")
         if self.store.demo:
-            return {"demo": True, "answer": "Demo fixture: " + item.get("annotation", {}).get("purpose", "Purpose is not recorded.")
+            description = item.get("annotation", {}).get("purpose") or ("Recorded description: " + item["description"] if item.get("description") else "Purpose is not recorded")
+            return {"demo": True, "answer": "Demo fixture: " + description.rstrip(".") + "."
                     + " Observed state: " + item.get("state", "unknown") + ". A state or exit code alone does not establish the application-level cause.",
                     "unknowns": ["Live model responses are disabled in the synthetic demo."], "nextChecks": [],
                     "online": host["online"], "stale": not host["online"], "collectedAt": host.get("collectedAt"),

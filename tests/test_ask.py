@@ -51,6 +51,13 @@ class AskTests(unittest.TestCase):
             self.post({**self.body, "message": "x" * 13000})
         self.assertEqual(caught.exception.code, 413)
 
+    def test_demo_includes_recorded_description_when_purpose_is_missing(self):
+        self.body["selection"].update(name="homepage", scope="container")
+        with self.post() as response:
+            answer = json.load(response)
+        self.assertIn("Your homelab start page", answer["answer"])
+        self.assertNotIn("Purpose is not recorded", answer["answer"])
+
     def test_browser_cannot_choose_destination_or_forge_inventory(self):
         for body, code in [({**self.body, "url": "http://other.invalid"}, 400),
                            ({**self.body, "selection": {**self.body["selection"], "name": "absent.service"}}, 404)]:
