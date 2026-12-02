@@ -51,7 +51,7 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn("TOP_SECRET", json.dumps(value))
         self.assertNotIn("private.example", json.dumps(value))
         self.assertEqual(len(value["entries"][0]["lines"]), 3)
-        result = inspect_evidence({**self.options, "action": "search", "query": "TOP_SECRET"})
+        result = inspect_evidence({**self.options, "action": "search", "path": "", "query": "TOP_SECRET"})
         self.assertEqual(result["entries"], [])
 
     def test_file_catalog_search_and_line_windows_are_bounded(self):
@@ -61,11 +61,24 @@ class EvidenceTests(unittest.TestCase):
         value = inspect_evidence({**self.options, "path": "many.py"})["entries"][0]
         self.assertEqual(len(value["lines"]), 100)
         self.assertTrue(value["truncated"])
-        matches = inspect_evidence({**self.options, "action": "search", "query": "needle"})["entries"]
+        matches = inspect_evidence({**self.options, "action": "search", "path": "", "query": "needle"})["entries"]
         self.assertEqual(matches[0]["path"], "many.py")
         self.assertEqual(len(matches[0]["lines"]), 12)
         with patch("homelab.evidence.MAX_FILES", 1):
             self.assertTrue(catalog(self.root)[1])
+
+    def test_search_respects_exact_file_and_directory_scopes(self):
+        for folder in ("one", "two"):
+            (self.root / folder).mkdir()
+            (self.root / folder / "worker.py").write_text("needle = 42\n")
+        def search(path):
+            return inspect_evidence({**self.options, "action": "search", "path": path, "query": "needle"})
+        self.assertEqual([e["path"] for e in search("one/worker.py")["entries"]], ["one/worker.py"])
+        self.assertEqual([e["path"] for e in search("one/")["entries"]], ["one/worker.py"])
+        self.assertEqual(len(search("")["entries"]), 2)
+        for unsafe in ("../", "/tmp", ".git", "data", "secrets/key.py"):
+            self.assertIn("error", search(unsafe))
+            self.assertEqual(search(unsafe)["entries"], [])
 
     @patch("homelab.evidence.command")
     def test_unit_and_logs_are_selected_read_only_and_redacted(self, run):
