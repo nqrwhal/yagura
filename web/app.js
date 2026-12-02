@@ -51,6 +51,7 @@ let current = "overview",
   connectionLost = false,
   renderedLastKnown = false,
   detailContext = null;
+let askState = null;
 const humanBytes = (n) => {
   if (!Number.isFinite(n)) return "—";
   const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
@@ -581,6 +582,7 @@ function renderDetailFreshness() {
   banner.hidden = !label;
 }
 async function openDetail(row, category) {
+  resetAsk();
   detailContext = null;
   const requestId = ++detailRequest,
     name = category === "hosts" ? row.id : row.name || row.mount,
@@ -722,6 +724,8 @@ async function openDetail(row, category) {
     $("detail-body").innerHTML =
       `<p id="detail-freshness" class="detail-error" hidden></p><div class="detail-tabs" role="tablist" aria-label="Details"><button id="tab-summary" class="selected" role="tab" aria-selected="true" aria-controls="panel-summary" tabindex="0" data-panel="summary">Summary</button><button id="tab-runtime" role="tab" aria-selected="false" aria-controls="panel-runtime" tabindex="-1" data-panel="runtime">Runtime</button><button id="tab-history" role="tab" aria-selected="false" aria-controls="panel-history" tabindex="-1" data-panel="history">History</button></div><div id="panel-summary" role="tabpanel" aria-labelledby="tab-summary" tabindex="0" data-detail-panel="summary">${cause ? `<p class="detail-error">${esc(cause)}</p>` : ""}${detailsList(entries)}${repo}</div><div id="panel-runtime" role="tabpanel" aria-labelledby="tab-runtime" tabindex="0" data-detail-panel="runtime" hidden>${runtime}${(data.diagnostics.warnings || []).map((w) => `<p class="detail-error">${esc(w)}</p>`).join("")}</div><div id="panel-history" role="tabpanel" aria-labelledby="tab-history" tabindex="0" data-detail-panel="history" hidden>${history}</div>`;
     renderDetailFreshness();
+    if (category === "services" && snapshot?.ask?.enabled)
+      mountAsk({ host: hostId, category, name, scope: row.scope || "" });
   } catch (error) {
     if (requestId === detailRequest)
       $("detail-body").innerHTML = '<p class="detail-error">Unavailable</p>';
@@ -736,6 +740,177 @@ function selectDetailTab(b) {
   }
   for (const panel of $("detail-body").querySelectorAll("[data-detail-panel]"))
     panel.hidden = panel.dataset.detailPanel !== b.dataset.panel;
+  if (b.dataset.panel === "ask" && askState) {
+    if (!askState.started)
+      submitAsk(
+        "What is this service for, and what does its current state tell us?",
+        true,
+      );
+    $("ask-question").focus();
+  }
+}
+function resetAsk() {
+  askState?.controller?.abort();
+  askState = null;
+}
+function mountAsk(selection) {
+  askState = {
+    selection,
+    conversation: crypto.randomUUID(),
+    started: false,
+    busy: false,
+    controller: null,
+  };
+  const tab = document.createElement("button");
+  tab.id = "tab-ask";
+  tab.dataset.panel = "ask";
+  tab.setAttribute("role", "tab");
+  tab.setAttribute("aria-selected", "false");
+  tab.setAttribute("aria-controls", "panel-ask");
+  tab.tabIndex = -1;
+  tab.textContent = "Ask";
+  $("detail-body").querySelector("[role=tablist]").append(tab);
+  const panel = document.createElement("div");
+  panel.id = "panel-ask";
+  panel.dataset.detailPanel = "ask";
+  panel.hidden = true;
+  panel.setAttribute("role", "tabpanel");
+  panel.setAttribute("aria-labelledby", "tab-ask");
+  panel.innerHTML =
+    '<div id="ask-transcript" class="ask-transcript" role="log" aria-label="Conversation"></div><form id="ask-form" class="ask-form"><textarea id="ask-question" rows="2" maxlength="2000" required placeholder="Ask" aria-label="Question"></textarea><button id="ask-send" class="button" type="submit">Send</button></form>';
+  $("detail-body").append(panel);
+  $("ask-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const message = $("ask-question").value.trim();
+    if (message && !askState?.busy) {
+      $("ask-question").value = "";
+      submitAsk(message);
+    }
+  });
+  $("ask-question").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      if (!askState?.busy) $("ask-form").requestSubmit();
+    }
+  });
+}
+async function submitAsk(message, implicit = false) {
+  const state = askState;
+  if (!state || state.busy) return;
+  state.started = state.busy = true;
+  state.controller = new AbortController();
+  $("ask-send").disabled = true;
+  const transcript = $("ask-transcript");
+  if (!implicit) {
+    const question = document.createElement("p");
+    question.className = "ask-question";
+    question.textContent = message;
+    transcript.append(question);
+  }
+  const article = document.createElement("article");
+  article.className = "ask-answer";
+  const status = document.createElement("p");
+  status.setAttribute("role", "status");
+  status.className = "section-note";
+  status.textContent = "Thinking…";
+  article.append(status);
+  transcript.append(article);
+  while (transcript.children.length > 14) transcript.firstElementChild.remove();
+  try {
+    const response = await fetch("/api/ask", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Yagura-Ask": "1" },
+      body: JSON.stringify({
+        selection: state.selection,
+        message,
+        conversation: state.conversation,
+      }),
+      signal: AbortSignal.any([
+        state.controller.signal,
+        AbortSignal.timeout(70000),
+      ]),
+    });
+    const result = await response.json();
+    if (askState !== state) return;
+    if (!response.ok) throw new Error(result.error || "Ask unavailable");
+    article.replaceChildren();
+    const answer = document.createElement("p");
+    answer.textContent = result.answer;
+    article.append(answer);
+    for (const [label, values] of [
+      ["Unknown", result.unknowns],
+      ["Checks", result.nextChecks],
+    ]) {
+      if (!values?.length) continue;
+      const heading = document.createElement("h3"),
+        list = document.createElement("ul");
+      heading.textContent = label;
+      for (const value of values) {
+        const li = document.createElement("li");
+        li.textContent = value;
+        list.append(li);
+      }
+      article.append(heading, list);
+    }
+    const sources = document.createElement("div");
+    sources.className = "ask-sources";
+    for (const source of result.sources || []) {
+      if (!["summary", "runtime", "history"].includes(source.view)) continue;
+      const button = document.createElement("button");
+      button.className = "ask-source";
+      button.textContent = source.label;
+      button.title = `${source.selection.name} · ${date(source.observedAt)}`;
+      button.addEventListener("click", async () => {
+        if (
+          JSON.stringify(source.selection) !== JSON.stringify(state.selection)
+        ) {
+          await openDetail(
+            {
+              hostId: source.selection.host,
+              name: source.selection.name,
+              scope: source.selection.scope,
+            },
+            "services",
+          );
+        }
+        const tab = $("tab-" + source.view);
+        if (tab) {
+          selectDetailTab(tab);
+          tab.focus();
+        }
+      });
+      sources.append(button);
+    }
+    const age = document.createElement("span");
+    age.className = "section-note";
+    age.textContent = [
+      result.demo ? "Demo" : result.stale ? "Last known" : "",
+      ago(result.collectedAt),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    sources.append(age);
+    article.append(sources);
+  } catch (error) {
+    if (askState !== state || error.name === "AbortError") return;
+    status.className = "detail-error";
+    status.setAttribute("role", "alert");
+    status.textContent =
+      error.name === "TimeoutError" ? "Timed out" : error.message;
+    const retry = document.createElement("button");
+    retry.className = "ask-source";
+    retry.textContent = "Retry";
+    retry.addEventListener("click", () => {
+      article.remove();
+      submitAsk(message, true);
+    });
+    article.append(retry);
+  } finally {
+    if (askState === state) {
+      state.busy = false;
+      $("ask-send").disabled = false;
+    }
+  }
 }
 $("detail-body").addEventListener("click", (e) => {
   const b = e.target.closest("[data-panel]");
@@ -757,6 +932,7 @@ $("detail-body").addEventListener("keydown", (e) => {
   tabs[next].focus();
 });
 $("detail").addEventListener("close", () => {
+  resetAsk();
   detailRequest++;
   detailContext = null;
 });

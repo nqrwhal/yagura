@@ -107,10 +107,52 @@ Private config can attach purpose/context to rows with
 `annotations.services`, `annotations.backups`, `annotations.schedules`, and
 `annotations.disks`, each keyed by entity name or mount. Optional annotation
 fields are `purpose`, `owner`, and `repository` (HTTP/HTTPS only).
+Ask can additionally use `origin`, `normalLifecycle`, `runbook`, `notes`, and
+`reviewedAt`. These are private free-text notes, not paths to read or commands
+to execute. If purpose is missing, Ask must say so rather than invent intent.
 
 For a co-located agent, `--socket /path/to/run/http.sock` exposes the same
 read-only API over a mode-0660 Unix socket. It does not add a network listener.
 Mount its parent directory, not the socket file, when bridging into a container.
+
+### Ask
+
+Services have an optional **Ask** tab: click once for context, then ask follow-up
+questions. Evidence buttons open the existing Summary, Runtime, or History view.
+The synthetic demo returns explicitly labeled fixture answers without any model
+call. Live Ask stays hidden until its server-side bridge is configured.
+
+Configure the [homelab-agent Ask runner](https://github.com/nqrwhal/homelab-agent)
+with the Yagura Unix socket and a dedicated `ASK_TOKEN` (not its internal control
+token). Add this to your **private** Yagura config:
+
+```json
+{
+  "ask": {
+    "url": "http://127.0.0.1:8768/api/v1/homelab/ask",
+    "token_env": "YAGURA_ASK_TOKEN"
+  }
+}
+```
+
+Set `YAGURA_ASK_TOKEN` to that same dedicated token in the Yagura process
+environment (for systemd, use a mode-0600 private `EnvironmentFile` drop-in).
+Provider keys belong only to homelab-agent. The browser receives neither token.
+The fixed endpoint must be HTTPS, or HTTP on loopback; redirects are rejected.
+Restart Yagura after changing environment variables.
+
+`POST /api/ask` validates inventory selection, JSON, origin, a same-site HttpOnly
+viewer cookie, and a custom header. The proxy derives the agent conversation ID
+from viewer + service + conversation using a process-local HMAC secret. Closing a
+service cancels the browser request and reopening starts a new conversation;
+in-flight backend work is bounded by its deadline. No Ask history is written to
+the Yagura database. Keep the deployment behind its existing private access layer.
+
+The agent shares sanitized selected-service telemetry and private context notes
+with the configured model only when asked. It has no action tools. Free-text
+notes and questions still need care: pattern redaction cannot identify every
+possible secret. Answers are plain text; model-supplied HTML and URLs are never
+rendered as markup or links. Freshness comes from telemetry, not model claims.
 
 ## Run continuously
 
