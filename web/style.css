@@ -1254,6 +1254,15 @@ dialog {
   background: var(--soft);
 }
 @media (max-width: 780px) {
+  .table-wrap td.name {
+    min-width: 200px;
+    max-width: none;
+  }
+  .table-wrap .name-button {
+    max-width: none;
+    white-space: nowrap;
+    overflow-wrap: normal;
+  }
   .nav-spacer {
     display: none;
   }
