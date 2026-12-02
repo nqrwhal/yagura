@@ -25,9 +25,14 @@
 
 .ask-transcript {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 24px;
   padding: 8px 0 24px;
   overflow-wrap: anywhere;
+}
+.ask-answer {
+  min-width: 0;
 }
 .ask-answer p {
   white-space: pre-wrap;
@@ -65,10 +70,13 @@
 }
 .ask-evidence summary {
   width: fit-content;
+  max-width: 100%;
   cursor: pointer;
   overflow-wrap: anywhere;
 }
 .ask-evidence pre {
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
   max-height: 24rem;
   overflow: auto;
