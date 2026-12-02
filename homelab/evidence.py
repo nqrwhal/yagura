@@ -10,6 +10,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import selectors
+import shlex
 import stat
 import subprocess
 import sys
@@ -101,28 +102,52 @@ def read_file(root, path):
 
 
 def catalog(root):
-    files, pending, visited, examined = [], [root], 0, 0
-    while pending:
-        directory = pending.pop()
-        visited += 1
-        if visited > 120:
-            return sorted(files), True
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                examined += 1
-                if examined > 2000:
-                    return sorted(files), True
-                if entry.name.startswith(".") or entry.name in EXCLUDED or SENSITIVE.search(entry.name) or entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    pending.append(Path(entry.path))
-                elif entry.is_file(follow_symlinks=False):
-                    path = Path(entry.path).relative_to(root).as_posix()
-                    if allowed(path):
-                        files.append(path)
-                        if len(files) >= MAX_FILES:
+    files, pending, visited, examined = [], [()], 0, 0
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        while pending:
+            parts = pending.pop()
+            visited += 1
+            if visited > 120:
+                return sorted(files), True
+            fd = os.dup(root_fd)
+            try:
+                for part in parts:
+                    child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        examined += 1
+                        if examined > 2000:
                             return sorted(files), True
-    return sorted(files), False
+                        if entry.name.startswith(".") or entry.name in EXCLUDED or SENSITIVE.search(entry.name) or entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append((*parts, entry.name))
+                        elif entry.is_file(follow_symlinks=False):
+                            path = "/".join((*parts, entry.name))
+                            if allowed(path):
+                                files.append(path)
+                                if len(files) >= MAX_FILES:
+                                    return sorted(files), True
+            except OSError:
+                continue  # Directory disappeared or became a symlink during the scan.
+            finally:
+                os.close(fd)
+        return sorted(files), False
+    finally:
+        os.close(root_fd)
+
+
+def unit_command(match):
+    try:
+        executable = Path(shlex.split(match[2])[0].lstrip("-+!@:")).name
+    except (ValueError, IndexError):
+        executable = "command"
+    if not re.fullmatch(r"[A-Za-z0-9_.+-]{1,100}", executable):
+        executable = "command"
+    return match[1] + "=" + executable + " [launch arguments omitted]"
 
 
 def excerpt(kind, path, text, start=1, modified=None):
@@ -182,7 +207,7 @@ def inspect_evidence(options):
                 unit = command(prefix + ["cat", "--no-pager", "--", options["name"]])
                 if unit:
                     # Never export launch arguments or environment values.
-                    unit = re.sub(r"(?m)^(Exec\w+)=[^\n]*", r"\1=[launch arguments omitted]", unit)
+                    unit = re.sub(r"(?m)^(Exec\w+)=([^\n]*)", unit_command, unit)
                     result["entries"].append(excerpt("unit", "Unit", unit))
         root, entrypoints = root_for(options)
         if not root or root == Path.home() or len(root.parts) < 3 or not root.is_dir():
