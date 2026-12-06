@@ -55,7 +55,7 @@ class AskTests(unittest.TestCase):
         self.body["selection"].update(name="homepage", scope="container")
         with self.post() as response:
             answer = json.load(response)
-        self.assertIn("Your homelab start page", answer["answer"])
+        self.assertIn("Internal homelab bookmark and status landing page", answer["answer"])
         self.assertNotIn("Purpose is not recorded", answer["answer"])
 
     def test_browser_cannot_choose_destination_or_forge_inventory(self):

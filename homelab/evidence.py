@@ -24,7 +24,7 @@ EXTENSIONS = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go", ".rs",
 NAMES = {"Dockerfile", "Makefile", "requirements.txt", "package.json", "go.mod", "go.sum"}
 EXCLUDED = {"node_modules", "vendor", "dist", "build", "data", "logs", "backups", "uploads", "cache", "__pycache__", "venv", "credentials", "secrets"}
 SENSITIVE = re.compile(r"(?i)(?:^|[._-])(?:env|secret|secrets|credentials|cookies|sessions|token|tokens|password|passwords|private[-_]?key)(?:$|[._-])")
-CREDENTIAL = r"(?:api[_-]?key|access[_-]?key|secret|token|password|authorization|cookie|credential|private[_-]?key)"
+CREDENTIAL = r"(?:api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|cookie|credential|private[_-]?key)"
 
 
 def redact(text):
@@ -35,13 +35,12 @@ def redact(text):
                   lambda m: m[1] + m[2] + re.sub(r"[^\n]+", "[redacted]", m[3]) + m[2], text)
     result = []
     for line in text.splitlines():
-        if re.search(r"(?i)(?:\b" + CREDENTIAL + r"[\w-]*[\"']?\s*[:=]|\b(?:Environment|EnvironmentFile|PassEnvironment|LoadCredential|SetCredential)\s*=|--[\w-]*(?:token|password|secret|api-key)\b)", line):
+        if re.search(r"(?i)(?:\b[\w-]*" + CREDENTIAL + r"[\w-]*[\"']?\s*[:=]|\b(?:Environment|EnvironmentFile|PassEnvironment|LoadCredential|SetCredential)\s*=|--[\w-]*(?:token|password|secret|api-key)\b)", line):
             line = "[redacted credential-bearing line]"
         line = re.sub(r"(?i)\bBearer\s+\S+|\b(?:sk|ghp|github_pat|AKIA)[-_][A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[redacted]", line)
         line = re.sub(r"\bAKIA[A-Z0-9]{16}\b|([\"'])[A-Za-z0-9_+=/-]{32,}\1", "[redacted]", line)
-        line = re.sub(r"https?://[^\s\"'<>]+|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|[\w.-]+\.ts\.net", "[redacted]", line)
-        line = re.sub(r"(?i)(^|[\s\"'=:(])/(?!api/|v\d+/)(?:[\w.~@+-]+/)+[\w.~@+-]*", r"\1[path]", line)
-        line = re.sub(r"\b(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)\d{1,3}(?:\.\d{1,3}){1,2}\b", "[host]", line)
+        line = re.sub(r"https?://[^\s\"'<>]*[?@][^\s\"'<>]*|[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}|[\w.-]+\.ts\.net", "[redacted]", line)
+        line = re.sub(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b", "[tailnet-host]", line)
         result.append(line[:1000])
     return "\n".join(result)
 
@@ -165,7 +164,7 @@ def excerpt(kind, path, text, start=1, modified=None):
 
 
 def root_for(options):
-    """Explicit per-service mapping wins; optional approved roots permit discovery."""
+    """Explicit per-service mapping wins; optional approved roots permit compose/service subdir discovery."""
     setting = options.get("mapping")
     if setting:
         return Path(setting["root"]).expanduser().resolve(strict=True), setting.get("entrypoints", [])
@@ -177,9 +176,13 @@ def root_for(options):
     else:
         prefix = ["systemctl"] + (["--user"] if options["scope"] == "user" else [])
         raw = command(prefix + ["show", "--value", "--property=WorkingDirectory", "--", options["name"]]) or ""
-    candidate = Path(raw.strip()).resolve() if raw.strip().startswith("/") else None
-    matches = [root for root in roots if candidate and (candidate == root or root in candidate.parents)]
-    return (max(matches, key=lambda p: len(p.parts)), []) if matches else (None, [])
+    raw = raw.strip().lstrip("!")
+    candidate = Path(raw).resolve() if raw.startswith("/") else None
+    if candidate and candidate != Path.home() and candidate.is_dir():
+        matches = [root for root in roots if candidate == root or root in candidate.parents]
+        if matches:
+            return candidate, []
+    return None, []
 
 
 def inspect_evidence(options):
@@ -219,7 +222,7 @@ def inspect_evidence(options):
         if action == "tree":
             return result
         if action == "context":
-            defaults = ["README.md", "src/main.ts", "src/index.ts", "main.py", "app.py", "package.json", "compose.yaml", "deploy/compose.yaml", "docker-compose.yml"]
+            defaults = ["compose.yaml", "docker-compose.yml", "docker-compose.yaml", "deploy/compose.yaml", "README.md", "src/main.ts", "src/index.ts", "main.py", "app.py", "package.json"]
             paths = list(dict.fromkeys(entrypoints + defaults))
             for path in paths:
                 if path not in result["files"]:
@@ -228,7 +231,7 @@ def inspect_evidence(options):
                     text, modified = read_file(root, path)
                     item = excerpt("source", path, text, modified=modified)
                     # Initial context is compact; tools can expand to full windows.
-                    item["lines"] = item["lines"][:45]
+                    item["lines"] = item["lines"][:60]
                     item["endLine"] = len(item["lines"])
                     item["truncated"] = len(text.splitlines()) > len(item["lines"])
                     result["entries"].append(item)
@@ -247,6 +250,9 @@ def inspect_evidence(options):
             query = options.get("query", "")
             if not isinstance(query, str) or not 2 <= len(query) <= 100:
                 raise ValueError("Use a short literal search")
+            start = options.get("start", 1)
+            if isinstance(start, bool) or not isinstance(start, int) or not 1 <= start <= 200_000:
+                raise ValueError("Invalid search offset")
             target = options.get("path", "")
             paths = result["files"]
             if target:
@@ -269,14 +275,19 @@ def inspect_evidence(options):
                 if scanned > 1_000_000:
                     result["truncated"] = True
                     break
+                last_end = 0
                 for number, line in enumerate(redact(text).splitlines(), 1):
+                    if number < start or number <= last_end:
+                        continue
                     if query.casefold() in line.casefold():
                         item = excerpt("source", path, text, max(1, number - 3), modified)
                         item["lines"] = item["lines"][:12]
                         item["endLine"] = item["startLine"] + len(item["lines"]) - 1
                         item["truncated"] = True
                         result["entries"].append(item)
-                        break
+                        last_end = item["endLine"]
+                        if len(result["entries"]) >= 8:
+                            break
                 if len(result["entries"]) >= 8:
                     result["truncated"] = True
                     break

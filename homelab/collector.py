@@ -4,7 +4,6 @@ Only allowlisted, read-only commands are executed. No container environment,
 unit command lines, logs, credentials, or cron arguments leave the host.
 """
 import base64
-import datetime as dt
 import glob
 import json
 import os
@@ -15,6 +14,66 @@ import socket
 import subprocess
 import sys
 import time
+
+PLUMBING_PREFIXES = (
+    "org.gnome.", "org.freedesktop.", "gvfs-", "xdg-", "gnome-session",
+    "gnome-initial-setup", "gnome-keyring", "gnome-software", "gnome-disk-utility",
+    "pipewire", "wireplumber", "pulseaudio", "at-spi", "dbus", "dconf",
+    "evolution-", "speech-dispatcher", "ubuntu-insights", "ubuntu-report",
+    "update-notifier", "apt-daily", "man-db", "motd-news", "sysstat",
+    "e2scrub", "xfs_scrub", "fstrim", "logrotate", "dpkg-db-backup",
+    "anacron", "crontab:", "phpsessionclean", "php:", "systemd-",
+    "getty@", "serial-getty@", "container-getty@", "user@", "user-runtime-dir@",
+    "kmod-", "plymouth-", "apparmor", "polkit", "udisks2", "upower",
+    "colord", "modemmanager", "wpa_supplicant", "avahi-daemon", "accounts-daemon",
+    "rtkit-daemon", "switcheroo-control", "power-profiles-daemon", "bolt",
+    "fwupd", "packagekit", "unattended-upgrades", "apport", "whoopsie",
+    "kerneloops", "irqbalance", "multipathd", "open-iscsi", "lvm2-", "dm-event",
+    "finalrd", "console-setup", "keyboard-setup", "setvtrgb", "grub-",
+    "secureboot-", "ua-timer", "snapd", "launchpadlib-", "pk-debconf",
+    "dirmngr", "gpg-agent", "keyboxd", "gcr-ssh-agent", "ssh-agent",
+    "localsearch", "thunar", "mpris-proxy", "filter-chain", "spice-vdagent",
+    "user-dirs-update", "cups", "alsa-", "bluetooth", "rsyslog", "cron.service",
+    "ssh.service", "sshd.service", "networkd-dispatcher", "thermald", "acpid",
+    "irq", "blk-availability", "setserial", "plymouth", "initrd-",
+    "auditd", "auth-rpcgss", "cloud-", "connman", "console-screen", "dmesg",
+    "emergency", "fcoe", "firewalld", "getty-static", "gpu-manager", "grub2",
+    "gssproxy", "hv_kvp", "ifupdown", "iscsi", "kbd", "kdump", "kexec",
+    "ldconfig", "lm-sensors", "mdadm-", "mkinitcpio", "modprobe@", "netevent",
+    "netfilter-", "netplan-", "nfs-utils", "nslcd", "ntp", "nvmef", "nvmf-",
+    "oem-config", "open-vm-tools", "openntpd", "openvpn", "ovsdb-", "pollinate",
+    "qemu-kvm", "rbdmap", "rc-local", "rescue", "rpc-", "rpcbind", "sshd-",
+    "sshd@", "ssl-cert", "sssd", "system76-power", "tlp", "tpm-", "tuned",
+    "ua-", "ubuntu-advantage", "ufw", "user-session-migration", "uuidd",
+    "vgauth", "winbind", "zfs-", "gnome-remote-desktop.service",
+    "networking.service", "networkmanager-wait-online", "earlyoom",
+)
+
+USER_VISIBLE_DESKTOP_UNITS = {
+    "gnome-remote-desktop-headless.service",
+    "gnome-headless-session.service",
+}
+
+SENSITIVE_MOUNT_RE = re.compile(
+    r"(?i)(?:^|/)(?:\.?secrets?|tokens?|passwords?|credentials?|cookies|auths|\.env|private[_-]?key|\.cloudflared)(?:/|$)"
+)
+IGNORED_MOUNT_DESTS = {"/etc/localtime", "/etc/hosts", "/etc/resolv.conf", "/etc/hostname", "/run/dbus"}
+IFACE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+
+def is_plumbing(name, kind, scope="", state="running"):
+    if kind == "docker" or state == "failed":
+        return False
+    low = (name or "").lower()
+    if low in USER_VISIBLE_DESKTOP_UNITS:
+        return False
+    if low.startswith(PLUMBING_PREFIXES):
+        return True
+    if kind == "systemd" and scope == "system" and (
+        low.startswith(("snap.", "systemd@", "dracut-")) or low in ("snapd.service", "snapd.seeded.service")
+    ):
+        return True
+    return False
 
 
 def run(args, warnings, capability, timeout=8):
@@ -53,24 +112,29 @@ def systemd(scope, warnings):
         item = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
         if not item.get("Id"):
             continue
-        services.append({"name": item["Id"], "description": safe_description(item.get("Description", "")),
+        state = service_state(item.get("ActiveState"), item.get("SubState"))
+        name = item["Id"]
+        services.append({"name": name, "description": safe_description(item.get("Description", "")),
                          "kind": "systemd", "scope": scope,
-                         "state": service_state(item.get("ActiveState"), item.get("SubState")),
+                         "state": state,
                          "detail": item.get("SubState", "unknown"),
                          "enabled": item.get("UnitFileState", "unknown"),
                          "result": item.get("Result", "unknown"),
                          "exitCode": item.get("ExecMainStatus", ""),
                          "lastExit": item.get("ExecMainExitTimestamp", ""),
-                         "since": item.get("ActiveEnterTimestamp", "")})
+                         "since": item.get("ActiveEnterTimestamp", ""),
+                         "plumbing": is_plumbing(name, "systemd", scope, state)})
     raw = run(prefix + ["list-timers", "--all", "--output=json", "--no-pager"], warnings, scope + " timers")
     timers = []
     try:
         for item in json.loads(raw or "[]"):
             def stamp(value):
                 return value / 1_000_000 if isinstance(value, (int, float)) and 0 < value < 1e18 else None
-            timers.append({"name": item["unit"], "target": item.get("activates", ""),
+            unit = item["unit"]
+            timers.append({"name": unit, "target": item.get("activates", ""),
                            "scope": scope, "kind": "timer", "next": stamp(item.get("next")),
-                           "last": stamp(item.get("last"))})
+                           "last": stamp(item.get("last")),
+                           "plumbing": is_plumbing(unit, "timer", scope)})
     except (ValueError, KeyError, TypeError):
         warnings.append(scope + " timer format unsupported")
     return services, timers
@@ -93,23 +157,127 @@ def disks(warnings):
     return result
 
 
+def _format_ports(raw_ports):
+    ports = []
+    seen = set()
+    for cport, bindings in (raw_ports or {}).items():
+        if not bindings:
+            continue
+        for b in bindings:
+            hp = str(b.get("HostPort") or "")
+            if not hp:
+                continue
+            hip = str(b.get("HostIp") or "")
+            if hip in ("", "0.0.0.0", "::"):
+                label = f"{hp}->{cport}"
+            elif hip.startswith("100."):
+                label = f"tailnet:{hp}->{cport}"
+            else:
+                label = f"{hip}:{hp}->{cport}"
+            if label not in seen:
+                seen.add(label)
+                ports.append(label)
+    return ports
+
+
+def _sanitize_mounts(raw_mounts):
+    mounts = []
+    for m in raw_mounts or []:
+        mtype = m.get("Type", "")
+        if mtype not in ("bind", "volume"):
+            continue
+        dst = str(m.get("Destination") or "")
+        src = str(m.get("Source") or m.get("Name") or "")
+        if not dst or dst in IGNORED_MOUNT_DESTS:
+            continue
+        if SENSITIVE_MOUNT_RE.search(src) or SENSITIVE_MOUNT_RE.search(dst) or ".env" in os.path.basename(src):
+            continue
+        mounts.append({
+            "source": src,
+            "destination": dst,
+            "rw": bool(m.get("RW", True)),
+            "type": mtype,
+        })
+    return mounts
+
+
+def _extract_container_meta(raw_list):
+    inspected = {}
+    id_map = {}
+    objs = []
+    for line in raw_list:
+        try:
+            c = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(c, dict) or ("Config" not in c and "HostConfig" not in c):
+            continue
+        name = str(c.get("Name") or "").lstrip("/")
+        if not name:
+            continue
+        cid = str(c.get("Id") or "")
+        if cid:
+            id_map[cid] = name
+            id_map[cid[:12]] = name
+        objs.append((name, c))
+    for name, c in objs:
+        cfg = c.get("Config") or {}
+        labels = cfg.get("Labels") or {}
+        state_obj = c.get("State") or {}
+        hc = c.get("HostConfig") or {}
+        ns = c.get("NetworkSettings") or {}
+        net_mode = str(hc.get("NetworkMode") or "")
+        if net_mode.startswith("container:"):
+            target = net_mode.split(":", 1)[1]
+            net_mode = "container:" + id_map.get(target, id_map.get(target[:12], target[:12]))
+        inspected[name] = {
+            "project": labels.get("com.docker.compose.project", ""),
+            "composeService": labels.get("com.docker.compose.service", ""),
+            "health": (state_obj.get("Health") or {}).get("Status"),
+            "restarts": int(c.get("RestartCount") or 0),
+            "networkMode": net_mode,
+            "networks": sorted((ns.get("Networks") or {}).keys()),
+            "ports": _format_ports(ns.get("Ports")),
+            "mounts": _sanitize_mounts(c.get("Mounts")),
+        }
+    return inspected
+
+
 def docker(warnings):
     if not shutil.which("docker"):
         return []
     raw = run(["docker", "ps", "-a", "--format", "{{json .}}"], warnings, "containers")
-    result = []
+    parsed = []
+    names = []
     for line in raw.splitlines():
         try:
             item = json.loads(line)
-            status = item.get("Status", "")
-            state = "running" if item.get("State") == "running" else "stopped"
-            if "unhealthy" in status.lower() or item.get("State") in ("dead", "restarting"):
-                state = "failed"
-            result.append({"name": item["Names"], "description": item.get("Image", ""),
-                           "kind": "docker", "scope": "container", "state": state,
-                           "detail": status, "enabled": "—", "result": "", "since": item.get("RunningFor", "")})
+            if "Names" not in item:
+                continue
+            parsed.append(item)
+            names.append(item["Names"])
         except (ValueError, KeyError):
             warnings.append("A container record could not be parsed")
+    meta_by_name = {}
+    if names:
+        inspect_raw = run(["docker", "inspect", "--type=container", "--format", "{{json .}}", "--", *names],
+                          warnings, "container metadata", timeout=12)
+        if inspect_raw:
+            meta_by_name = _extract_container_meta(inspect_raw.splitlines())
+    result = []
+    for item in parsed:
+        name = item["Names"]
+        status = item.get("Status", "")
+        state = "running" if item.get("State") == "running" else "stopped"
+        if "unhealthy" in status.lower() or item.get("State") in ("dead", "restarting"):
+            state = "failed"
+        entry = {"name": name, "description": item.get("Image", ""),
+                 "kind": "docker", "scope": "container", "state": state,
+                 "detail": status, "enabled": "—", "result": "", "since": item.get("RunningFor", ""),
+                 "plumbing": False}
+        if name in meta_by_name:
+            entry.update(meta_by_name[name])
+        result.append(entry)
     return result
 
 
@@ -136,9 +304,34 @@ def cron(warnings):
             fields = line.split()
             count = 1 if line.startswith("@") else 5
             if len(fields) > count + int(system):
-                jobs.append({"name": source + ":" + str(number), "kind": "cron", "scope": "system" if system else "user",
-                             "schedule": " ".join(fields[:count]), "target": "Command hidden for privacy", "last": None, "next": None})
+                job_name = source + ":" + str(number)
+                scope = "system" if system else "user"
+                jobs.append({"name": job_name, "kind": "cron", "scope": scope,
+                             "schedule": " ".join(fields[:count]), "target": "Command hidden for privacy",
+                             "last": None, "next": None,
+                             "plumbing": is_plumbing(job_name, "cron", scope)})
     return jobs
+
+
+def collect_interfaces(names):
+    result = []
+    for iface in names or []:
+        if not isinstance(iface, str) or not IFACE_RE.fullmatch(iface):
+            continue
+        base = pathlib.Path("/sys/class/net") / iface
+        if not base.is_dir():
+            continue
+        info = {"name": iface, "operstate": "unknown", "speed": None, "mtu": None}
+        for field, conv in (("operstate", str), ("speed", int), ("mtu", int)):
+            try:
+                val = conv((base / field).read_text().strip())
+                if field == "speed" and val < 0:
+                    val = None
+                info[field] = val
+            except (OSError, ValueError):
+                pass
+        result.append(info)
+    return result
 
 
 def collect(options=None):
@@ -173,19 +366,47 @@ def collect(options=None):
                                      "running" if service["state"] == "running" else
                                      "completed" if service.get("lastExit") else "unknown",
                             "result": service["result"], "last": service.get("lastExit", ""),
+                            "plumbing": bool(service.get("plumbing", False)),
                             "detail": "Unit result only · restore integrity not verified"})
     for artifact in options.get("backup_artifacts", []):
         item = {"name": artifact["name"], "scope": "artifact", "state": "unknown", "last": None,
-                "detail": "Artifact recency only · restore integrity not verified"}
-        try:
-            info = pathlib.Path(os.path.expanduser(artifact["path"])).stat()
-            item["last"] = info.st_mtime
-            item["state"] = "completed" if time.time() - info.st_mtime < artifact.get("max_age_hours", 36) * 3600 else "stale"
-        except OSError:
-            item["detail"] = "Artifact missing or inaccessible"
+                "plumbing": False, "detail": "Artifact recency only · restore integrity not verified"}
+        max_age = artifact.get("max_age_hours", 36) * 3600
+        if "latest_dir" in artifact:
+            base = pathlib.Path(os.path.expanduser(artifact["latest_dir"]))
+            prefix = artifact.get("prefix", "")
+            candidates = []
+            try:
+                if base.is_dir():
+                    for entry in base.iterdir():
+                        if entry.name.startswith("."):
+                            continue
+                        if prefix and not entry.name.startswith(prefix):
+                            continue
+                        try:
+                            candidates.append((entry.stat().st_mtime, entry.name))
+                        except OSError:
+                            continue
+                if candidates:
+                    mtime, latest_name = max(candidates)
+                    item["last"] = mtime
+                    item["state"] = "completed" if time.time() - mtime < max_age else "stale"
+                    item["detail"] = f"Latest snapshot: {latest_name} · restore integrity not verified"
+                else:
+                    item["detail"] = "No matching snapshot entries found"
+            except OSError:
+                item["detail"] = "Snapshot directory inaccessible"
+        else:
+            try:
+                info = pathlib.Path(os.path.expanduser(artifact["path"])).stat()
+                item["last"] = info.st_mtime
+                item["state"] = "completed" if time.time() - info.st_mtime < max_age else "stale"
+            except OSError:
+                item["detail"] = "Artifact missing or inaccessible"
         backups.append(item)
     return {"collectedAt": time.time(), "hostname": socket.gethostname(), "uptime": uptime,
             "load": list(os.getloadavg()), "cores": os.cpu_count() or 1, "memory": memory,
+            "interfaces": collect_interfaces(options.get("interfaces", [])),
             "services": services, "schedules": timers, "disks": disks(warnings), "backups": backups,
             "warnings": sorted(set(warnings))}
 
@@ -195,10 +416,40 @@ def diagnostics(options):
     warnings = []
     name = options["name"]
     if options["kind"] == "docker":
-        template = '{"state":{{json .State.Status}},"running":{{json .State.Running}},"exitCode":{{json .State.ExitCode}},"oomKilled":{{json .State.OOMKilled}},"pid":{{json .State.Pid}},"started":{{json .State.StartedAt}},"finished":{{json .State.FinishedAt}},"restarts":{{json .RestartCount}},"image":{{json .Config.Image}},"restartPolicy":{{json .HostConfig.RestartPolicy.Name}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}"not configured"{{end}},"failingStreak":{{if .State.Health}}{{json .State.Health.FailingStreak}}{{else}}0{{end}}}'
-        raw = run(["docker", "inspect", "--type=container", "--format", template, "--", name], warnings, "container diagnostics")
+        raw = run(["docker", "inspect", "--type=container", "--format", "{{json .}}", "--", name], warnings, "container diagnostics")
         try:
-            fields = json.loads(raw)
+            c = json.loads(raw)
+            cfg = c.get("Config") or {}
+            labels = cfg.get("Labels") or {}
+            state_obj = c.get("State") or {}
+            health = state_obj.get("Health") or {}
+            hc = c.get("HostConfig") or {}
+            ns = c.get("NetworkSettings") or {}
+            net_mode = str(hc.get("NetworkMode") or "")
+            if net_mode.startswith("container:"):
+                cid = net_mode.split(":", 1)[1]
+                target = run(["docker", "inspect", "--type=container", "--format", "{{.Name}}", "--", cid], [], "network parent", timeout=4).strip().lstrip("/")
+                net_mode = "container:" + (target or cid[:12])
+            fields = {
+                "state": state_obj.get("Status"),
+                "running": state_obj.get("Running"),
+                "exitCode": state_obj.get("ExitCode"),
+                "oomKilled": state_obj.get("OOMKilled"),
+                "pid": state_obj.get("Pid"),
+                "started": state_obj.get("StartedAt"),
+                "finished": state_obj.get("FinishedAt"),
+                "restarts": c.get("RestartCount"),
+                "image": cfg.get("Image"),
+                "project": labels.get("com.docker.compose.project", ""),
+                "composeService": labels.get("com.docker.compose.service", ""),
+                "restartPolicy": (hc.get("RestartPolicy") or {}).get("Name"),
+                "networkMode": net_mode,
+                "networks": sorted((ns.get("Networks") or {}).keys()),
+                "ports": _format_ports(ns.get("Ports")),
+                "mounts": _sanitize_mounts(c.get("Mounts")),
+                "health": health.get("Status", "not configured"),
+                "failingStreak": health.get("FailingStreak", 0),
+            }
         except ValueError:
             fields = {}
     else:
