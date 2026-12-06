@@ -247,8 +247,20 @@ def inspect_evidence(options):
             query = options.get("query", "")
             if not isinstance(query, str) or not 2 <= len(query) <= 100:
                 raise ValueError("Use a short literal search")
+            target = options.get("path", "")
+            paths = result["files"]
+            if target:
+                if not isinstance(target, str):
+                    raise ValueError("Invalid search path")
+                if allowed(target):
+                    paths = [target]
+                elif allowed(target.rstrip("/") + "/probe.py"):
+                    prefix = target.rstrip("/") + "/"
+                    paths = [path for path in paths if path.startswith(prefix)]
+                else:
+                    raise ValueError("Invalid search path")
             scanned = 0
-            for path in result["files"]:
+            for path in paths:
                 try:
                     text, modified = read_file(root, path)
                 except (OSError, ValueError, UnicodeError):
