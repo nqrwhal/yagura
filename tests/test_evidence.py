@@ -46,7 +46,7 @@ class EvidenceTests(unittest.TestCase):
             self.assertFalse(allowed(path), path)
         (self.root / "native.env").write_text("API_KEY=TOP_SECRET")
         (self.root / "config.json").write_text('{"password":"TOP_SECRET"}')
-        (self.root / "private.py").write_text('api_key =\n    "TOP_SECRET"\nprint("https://private.example/token")\n')
+        (self.root / "private.py").write_text('api_key =\n    "TOP_SECRET"\nprint("https://private.example/token?api_key=TOP_SECRET")\n')
         value = inspect_evidence({**self.options, "path": "private.py"})
         self.assertNotIn("TOP_SECRET", json.dumps(value))
         self.assertNotIn("private.example", json.dumps(value))
@@ -86,7 +86,7 @@ class EvidenceTests(unittest.TestCase):
         value = inspect_evidence({**self.options, "action": "context"})
         raw = json.dumps(value)
         self.assertNotIn("TOP_SECRET", raw)
-        self.assertNotIn("/home/private", raw)
+        self.assertIn("/home/private/app.py:9", raw)
         self.assertIn("Restart=on-failure", raw)
         self.assertEqual(run.call_args_list[0].args[0][-1], "--unit=worker.service")
         self.assertEqual(run.call_args_list[1].args[0][-2:], ["--", "worker.service"])
@@ -96,6 +96,28 @@ class EvidenceTests(unittest.TestCase):
         value = inspect_evidence({**self.options, "mapping": None, "action": "tree"})
         self.assertFalse(value["available"])
         self.assertEqual(value["files"], [])
+
+    def test_search_finds_callers_after_definitions_and_supports_continuation(self):
+        (self.root / "worker.py").write_text("def failureDelay(): pass\n" + "# unrelated\n" * 48 + "failureDelay()\n")
+        options = {**self.options, "action": "search", "query": "failureDelay("}
+        matches = inspect_evidence(options)["entries"]
+        self.assertEqual([e["startLine"] for e in matches], [1, 47])
+        self.assertEqual([e["startLine"] for e in inspect_evidence({**options, "start": 40})["entries"]], [47])
+        for invalid in (0, -1, True, "40", 200_001):
+            self.assertIn("error", inspect_evidence({**options, "start": invalid}))
+
+    def test_search_caps_total_windows_even_with_many_matches_in_one_file(self):
+        (self.root / "worker.py").write_text(("needle()\n" + "# gap\n" * 20) * 20)
+        value = inspect_evidence({**self.options, "action": "search", "query": "needle"})
+        self.assertEqual(len(value["entries"]), 8)
+        self.assertTrue(value["truncated"])
+
+    def test_redaction_preserves_diagnostic_paths_and_plain_urls_not_credentials(self):
+        value = redact("/srv/app/main.py https://docs.example/guide\nhttps://docs.example/path?key=opaque\nAuthorization: Bearer abcdefghijklmnop")
+        self.assertIn("/srv/app/main.py", value)
+        self.assertIn("https://docs.example/guide", value)
+        self.assertNotIn("?key=", value)
+        self.assertNotIn("abcdefghijklmnop", value)
 
     def test_standalone_transport_matches_local_reader(self):
         raw = base64.b64encode(json.dumps(self.options).encode()).decode()

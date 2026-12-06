@@ -29,6 +29,7 @@ docker run --rm -p 127.0.0.1:8787:8787 yagura
 | View      | Data                                                                               |
 | --------- | ---------------------------------------------------------------------------------- |
 | Overview  | Host reachability, load, memory, failed services, capacity warnings                |
+| Topology  | Ingress, Compose stacks, network links, storage and backup relationships            |
 | Services  | All loaded system/user services and all Docker containers; search, filter, details |
 | Schedules | Systemd timer last/next activations and active user/system cron entries            |
 | Backups   | Matching systemd unit results and optional backup artifact recency                 |
@@ -36,7 +37,18 @@ docker run --rm -p 127.0.0.1:8787:8787 yagura
 
 Click a host or inventory row for details. Runtime diagnostics include selected
 systemd result/exit codes, restart counters, timestamps, dependencies, and Docker
-health/OOM state. Commands, logs, and environment variables are never returned.
+health/OOM state, network namespaces, published ports, networks and non-sensitive
+mounts. The inventory omits commands, logs and environment variables; the opt-in
+evidence reader described below provides bounded redacted logs and source.
+
+The topology groups Compose projects automatically. Optional private `topology`
+configuration can define `stacks`, `ingress`, `links`, `disks`, `storage_aliases`,
+`storage_edges` and `protection` relationships. Stack rules match host IDs and
+Compose projects, service names or prefixes. Link rules name inventoried host
+interfaces and optional expected speed/MTU. Explicit configuration describes
+relationships; observed state still comes from host telemetry. Keep actual host
+names, mount paths, endpoints and service mappings in private configuration.
+The synthetic demo includes example links and storage relationships.
 
 Live deployments record state transitions for seven days and load/memory samples
 for one day in SQLite under `data/` (`--data-dir` overrides it). History starts
@@ -122,7 +134,7 @@ Mount its parent directory, not the socket file, when bridging into a container.
 
 ### Ask
 
-Services have an optional **Ask** tab: click once for context, then ask follow-up
+Hosts, stacks and inventory rows have optional **Ask** context: click once, then ask follow-up
 questions. Evidence buttons open the existing Summary, Runtime, or History view.
 The synthetic demo returns explicitly labeled fixture answers without any model
 call. Live Ask stays hidden until its server-side bridge is configured.
@@ -148,12 +160,12 @@ Restart Yagura after changing environment variables.
 
 `POST /api/ask` validates inventory selection, JSON, origin, a same-site HttpOnly
 viewer cookie, and a custom header. The proxy derives the agent conversation ID
-from viewer + service + conversation using a process-local HMAC secret. Closing a
+from viewer + selection + conversation using a process-local HMAC secret. Closing a
 service cancels the browser request and reopening starts a new conversation;
 in-flight backend work is bounded by its deadline. No Ask history is written to
 the Yagura database. Keep the deployment behind its existing private access layer.
 
-The agent shares sanitized selected-service telemetry, source, unit configuration,
+The agent shares sanitized topology and inventory telemetry, source, unit configuration,
 recent logs and private context notes with the configured model only when asked.
 It has no action tools. Free-text source, logs, notes and questions still need care:
 pattern redaction cannot identify every
@@ -189,15 +201,20 @@ standalone reader runs over the existing strict SSH connection, on that host.
 
 `GET /api/evidence?host=atlas&category=services&name=worker.service&scope=user&action=context`
 reads a compact entrypoint bundle, redacted unit and selected journal/container tail.
-Actions `tree`, `read` (`path`, optional `start`), `search` (`query`, literal, not regex)
+Actions `tree`, `read` (`path`, optional `start`), `search` (`query`, literal, not regex;
+optional file/directory `path` and line `start` for continuation)
 and `logs` are read-only. Selection must exist in the current host inventory. Ask's
 sidecar still mounts only the dashboard socket, **not the host filesystem**.
 
 Source reads reject traversal, symlink components, hardlinks, non-regular files,
 hidden/secret/data/dependency directories, environment files and non-source formats.
 Windows are at most 100 lines/10,000 characters; files at most 256 KB, catalogs 400
-files/2,000 directory entries, searches 1 MB/eight excerpts. Process reads bound both
-time and pipe bytes. Unit environment and launch arguments are omitted. Reviewed
+files/2,000 directory entries, searches 1 MB/eight excerpts.
+Search can return multiple non-overlapping windows from a file, so a helper's
+definition does not hide its callers. Ordinary URLs and diagnostic paths are
+preserved; recognized credentials, credential-bearing URL components and sensitive
+files are filtered rather than replacing every host/path with an alias.
+Process reads bound both time and pipe bytes. Unit environment and launch arguments are omitted. Reviewed
 repositories must not contain unrecognized embedded credentials: redaction is
 defense in depth, not a substitute for choosing appropriate roots.
 

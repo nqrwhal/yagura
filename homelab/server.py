@@ -23,6 +23,7 @@ from .demo import snapshot as demo_snapshot
 from .history import History
 from .ask import Ask, AskError
 from .evidence import inspect_evidence
+from .topology import build_topology
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG = logging.getLogger("yagura")
@@ -56,7 +57,7 @@ def collect_host(host, operation="snapshot", request=None):
         if operation != "snapshot":
             return {"error": "Collection unavailable"}
         return {**meta, "online": False, "collectedAt": None, "error": "Collection unavailable. Check host reachability, SSH access, and Python 3.",
-                "services": [], "schedules": [], "disks": [], "backups": [], "warnings": []}
+                "interfaces": [], "services": [], "schedules": [], "disks": [], "backups": [], "warnings": []}
 
 
 class Store:
@@ -69,10 +70,13 @@ class Store:
         self.usage_at = 0
         self.detail_slots = threading.BoundedSemaphore(4)
         self.ask = Ask(self)
+        initial_hosts = [{"id": h["id"], "name": h.get("name", h["id"]), "role": h.get("role", "Linux host"),
+                          "online": False, "error": "First collection in progress",
+                          "interfaces": [], "services": [], "schedules": [], "disks": [], "backups": [], "warnings": []}
+                         for h in config.get("hosts", [])]
         self.value = {"demo": demo, "updatedAt": None, "refreshSeconds": config.get("refresh_seconds", 30),
-                      "hosts": [{"id": h["id"], "name": h.get("name", h["id"]), "role": h.get("role", "Linux host"),
-                                 "online": False, "error": "First collection in progress", "services": [], "schedules": [], "disks": [], "backups": [], "warnings": []}
-                                for h in config.get("hosts", [])]}
+                      "hosts": initial_hosts,
+                      "topology": build_topology(initial_hosts, config.get("topology", {}))}
 
     def update(self):
         if self.demo:
@@ -96,7 +100,10 @@ class Store:
                     error = host["error"]
                     host.update(old)
                     host.update(online=False, error=error)
-            value = {"demo": False, "updatedAt": time.time(), "refreshSeconds": self.config.get("refresh_seconds", 30), "hosts": hosts}
+            value = {"demo": False, "updatedAt": time.time(),
+                     "refreshSeconds": self.config.get("refresh_seconds", 30),
+                     "hosts": hosts,
+                     "topology": build_topology(hosts, self.config.get("topology", {}))}
         with self.lock:
             self.value = value
         if self.history and not self.demo:
@@ -114,10 +121,31 @@ class Store:
 
     def detail(self, query):
         host_id, category, name, scope = (query.get(k, [""])[0] for k in ("host", "category", "name", "scope"))
-        if category not in ("hosts", "services", "schedules", "backups", "disks"):
+        if category not in ("hosts", "services", "schedules", "backups", "disks", "stacks"):
             return None
         with self.lock:
-            host = next((h for h in self.value["hosts"] if h["id"] == host_id), None)
+            snap = dict(self.value)
+            host = next((h for h in snap["hosts"] if h["id"] == host_id), None)
+        if category == "stacks":
+            topology = snap.get("topology") or {}
+            node = next((n for n in topology.get("nodes", []) if n.get("id") == name), None)
+            if not node:
+                return None
+            node_host = next((h for h in snap["hosts"] if h["id"] == node.get("host")), host)
+            edges = [e for e in topology.get("edges", []) if e.get("from") == name or e.get("to") == name]
+            by_id = {n["id"]: n for n in topology.get("nodes", [])}
+            neighbors = [
+                {"direction": "in" if e["to"] == name else "out", "edge": e,
+                 "node": {k: by_id[nid].get(k) for k in ("id", "lane", "nodeType", "label", "state", "host", "selection") if k in by_id.get(nid, {})}}
+                for e in edges
+                for nid in [e["from"] if e["to"] == name else e["to"]]
+                if nid in by_id
+            ]
+            return {"item": node, "host": node_host["name"] if node_host else node.get("hostName", ""),
+                    "online": node_host["online"] if node_host else True,
+                    "collectedAt": node_host.get("collectedAt") if node_host else snap.get("updatedAt"),
+                    "history": {"events": [], "samples": node_host and self.history.query(node_host["id"], "hosts", node_host["id"], "")["samples"] if self.history and node_host else []},
+                    "diagnostics": {"fields": {}, "neighbors": neighbors}}
         if not host:
             return None
         item = host if category == "hosts" else next((s for s in host[category] if s.get("name", s.get("mount")) == name and s.get("scope", "") == scope), None)

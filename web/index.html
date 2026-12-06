@@ -3,8 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#1e1c1b" />
-    <meta name="description" content="Read-only homelab observability." />
+    <meta name="theme-color" content="#0b0e14" />
+    <meta name="description" content="Read-only homelab observability and interactive topology map." />
     <title>Yagura</title>
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/style.css" />
@@ -13,104 +13,127 @@
   <body>
     <a class="skip" href="#main">Skip to content</a>
     <aside class="sidebar">
-      <a class="brand" id="brand-link" href="/" aria-label="Dashboard home"
-        ><img src="/icon.svg" alt="" width="32" height="32" /><span
-          ><span id="wordmark">yagura</span></span
-        ></a
-      >
-      <div class="nav-spacer"></div>
+      <a class="brand" id="brand-link" href="/" aria-label="Dashboard home">
+        <img src="/icon.svg" alt="" width="28" height="28" />
+        <span class="brand-text">
+          <span id="wordmark">yagura</span>
+          <small class="brand-sub">Observatory</small>
+        </span>
+      </a>
       <nav aria-label="Dashboard sections" id="navigation"></nav>
+      <div class="sidebar-hosts" id="sidebar-hosts" aria-label="Hosts quick status"></div>
     </aside>
-    <div class="shell">
-      <span id="breadcrumb" hidden></span>
-      <main id="main" tabindex="-1">
-        <div class="page-heading">
-          <div>
-            <h1 id="page-title">Overview</h1>
-            <p id="page-description" hidden></p>
-          </div>
-          <button id="refresh" class="button">
-            <span id="refresh-icon"></span><span>Refresh</span>
-          </button>
-        </div>
-        <div class="status-line">
-          <span id="connection-dot" class="status-dot neutral"></span
-          ><span id="connection-text" role="status">Connecting</span
-          ><span class="status-separator">·</span><span id="last-updated"></span
-          ><span class="mode" id="mode" hidden></span>
-        </div>
-        <div id="error" class="error-banner" role="alert" hidden></div>
-        <section
-          id="summary"
-          class="summary-grid"
-          aria-label="Fleet summary"
-        ></section>
-        <section id="hosts-section">
-          <div class="section-heading">
-            <h2>Hosts <span id="host-count" class="count"></span></h2>
-          </div>
-          <div id="hosts" class="host-grid"></div>
-        </section>
-        <section id="attention-section">
-          <div class="section-heading">
-            <h2>Alerts <span id="attention-count" class="count"></span></h2>
-          </div>
-          <div id="attention" class="attention-list"></div>
-        </section>
-        <section class="inventory">
-          <div class="section-heading">
-            <div>
-              <h2 id="inventory-title">Services</h2>
-              <p id="inventory-description"></p>
-            </div>
-            <span id="result-count" class="section-note"></span>
-          </div>
-          <div class="toolbar">
-            <label class="search"
-              ><span aria-hidden="true" id="search-icon"></span
-              ><input
-                id="search"
-                type="search"
-                placeholder="Search"
-                aria-label="Search inventory" /></label
-            ><label class="filter-label"
-              ><span class="sr-only">Host</span
-              ><select id="host-filter">
-                <option value="all">All hosts</option>
-              </select></label
-            ><label class="filter-label"
-              ><span class="sr-only">Status</span
-              ><select id="status-filter">
-                <option value="all">All statuses</option>
-                <option value="running">Running</option>
-                <option value="failed">Failed</option>
-                <option value="stopped">Stopped</option>
-                <option value="completed">Completed</option>
-                <option value="unknown">Unknown</option>
-              </select></label
-            >
-            <div class="segmented" id="kind-filter" aria-label="Service type">
-              <button class="selected" data-kind="all">All</button
-              ><button data-kind="docker">Containers</button
-              ><button data-kind="systemd">Systemd</button>
+
+    <div class="shell" id="shell">
+      <div class="shell-main">
+        <header class="topbar">
+          <div class="topbar-title">
+            <h1 id="page-title">Infrastructure Map</h1>
+            <div class="status-line">
+              <span id="connection-dot" class="status-dot neutral"></span>
+              <span id="connection-text" role="status">Connecting</span>
+              <span class="status-separator">·</span>
+              <span id="last-updated"></span>
+              <span class="mode" id="mode" hidden></span>
             </div>
           </div>
-          <div id="inventory-content" class="table-wrap"></div>
-        </section>
-      </main>
-    </div>
-    <dialog id="detail">
-      <div class="dialog-heading">
-        <h2 id="detail-title">Service details</h2>
-        <button
-          id="close-detail"
-          class="icon-button"
-          aria-label="Close service details"
-        >
-          ×
-        </button>
+          <div class="topbar-actions">
+            <button id="global-ask" class="button button-accent" hidden>
+              <span id="ask-icon"></span><span>Ask Yagura</span>
+            </button>
+            <button id="refresh" class="button">
+              <span id="refresh-icon"></span><span>Refresh</span>
+            </button>
+          </div>
+        </header>
+
+        <main id="main" tabindex="-1">
+          <div id="error" class="error-banner" role="alert" hidden></div>
+          <section id="status-ribbon" class="status-ribbon" aria-label="Fleet summary"></section>
+
+          <section id="view-topology" class="view-section">
+            <div class="toolbar topo-toolbar">
+              <label class="search">
+                <span aria-hidden="true" id="topo-search-icon"></span>
+                <input id="topo-search" type="search" placeholder="Filter map (stack, container, mount, port) — press /" aria-label="Filter topology map" />
+              </label>
+              <div class="segmented" id="edge-filter" aria-label="Connection layers">
+                <button class="selected" data-edge-kind="all">All Links</button>
+                <button data-edge-kind="ingress">Ingress</button>
+                <button data-edge-kind="storage">Storage</button>
+                <button data-edge-kind="network">Network</button>
+                <button data-edge-kind="backup">Backups</button>
+              </div>
+              <button id="toggle-dormant" class="button button-toggle" aria-pressed="false">Show Dormant</button>
+              <button id="topo-clear" class="button button-ghost" hidden>Clear Highlight</button>
+            </div>
+
+            <div id="topology-stage" class="topology-stage">
+              <svg id="topology-svg" class="topology-svg" aria-hidden="true"></svg>
+              <div id="topology-columns" class="topology-columns"></div>
+            </div>
+
+            <section id="attention-section" class="attention-strip">
+              <div class="section-heading">
+                <h2>Health &amp; Alerts <span id="attention-count" class="count"></span></h2>
+              </div>
+              <div id="attention" class="attention-list"></div>
+            </section>
+          </section>
+
+          <section id="view-inventory" class="view-section" hidden>
+            <div class="section-heading">
+              <div>
+                <h2 id="inventory-title">Services</h2>
+                <p id="inventory-description" class="section-note"></p>
+              </div>
+              <span id="result-count" class="section-note"></span>
+            </div>
+            <div id="fabric-cards" class="fabric-cards" hidden></div>
+            <div class="toolbar" id="inventory-toolbar">
+              <label class="search">
+                <span aria-hidden="true" id="search-icon"></span>
+                <input id="search" type="search" placeholder="Search" aria-label="Search inventory" />
+              </label>
+              <label class="filter-label">
+                <span class="sr-only">Host</span>
+                <select id="host-filter"><option value="all">All hosts</option></select>
+              </label>
+              <label class="filter-label">
+                <span class="sr-only">Status</span>
+                <select id="status-filter">
+                  <option value="all">All statuses</option>
+                  <option value="running">Running</option>
+                  <option value="completed">Completed</option>
+                  <option value="failed">Failed</option>
+                  <option value="stopped">Stopped</option>
+                  <option value="stale">Stale</option>
+                  <option value="unknown">Unknown</option>
+                </select>
+              </label>
+              <div class="segmented" id="kind-filter" aria-label="Service type">
+                <button class="selected" data-kind="all">All</button>
+                <button data-kind="docker">Containers</button>
+                <button data-kind="systemd">Systemd</button>
+              </div>
+              <button id="toggle-plumbing" class="button button-toggle" aria-pressed="false">OS Plumbing</button>
+            </div>
+            <div id="inventory-content" class="table-wrap"></div>
+          </section>
+        </main>
       </div>
-      <div id="detail-body"></div>
-    </dialog>
+
+      <aside id="inspector" class="inspector" aria-label="Entity inspector" hidden>
+        <div class="inspector-header">
+          <div class="inspector-titles">
+            <span id="inspector-kind" class="inspector-kind">Inspector</span>
+            <h2 id="inspector-title">Details</h2>
+            <p id="inspector-sub" class="inspector-sub"></p>
+          </div>
+          <button id="close-inspector" class="icon-button" aria-label="Close inspector">×</button>
+        </div>
+        <div id="inspector-body" class="inspector-body"></div>
+      </aside>
+    </div>
   </body>
 </html>
