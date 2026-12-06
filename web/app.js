@@ -1065,7 +1065,7 @@ async function submitAsk(message) {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Yagura-Ask": "1" },
       body: JSON.stringify({ selection: state.selection, message, conversation: state.conversation }),
-      signal: AbortSignal.any([state.controller.signal, AbortSignal.timeout(95000)]),
+      signal: AbortSignal.any([state.controller.signal, AbortSignal.timeout(135000)]),
     });
     const result = await resp.json();
     if (askState !== state) return;
