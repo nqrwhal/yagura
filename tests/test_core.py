@@ -1,9 +1,11 @@
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import threading
 import tempfile
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from urllib.error import HTTPError
@@ -11,9 +13,11 @@ from urllib.request import Request, urlopen
 from unittest.mock import patch
 
 from homelab import collector, evidence
+from homelab.actions import ActionError
 from homelab.demo import snapshot
 from homelab.server import Store, collect_host, handler_for
 from homelab.history import History
+from homelab.issues import Issues, find_issues
 from homelab.topology import build_topology
 
 
@@ -52,12 +56,15 @@ class CollectorTests(unittest.TestCase):
     def test_systemd_results_and_microsecond_timestamps(self, run):
         run.side_effect = [
             "Id=backup.service\nDescription=Archive\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainExitTimestamp=Tue 2026-01-01 01:00:00 UTC\n\n"
-            "Id=bad.service\nDescription=Failed job\nActiveState=failed\nSubState=failed\nResult=exit-code\n",
+            "Id=bad.service\nDescription=Failed job\nActiveState=failed\nSubState=failed\nResult=exit-code\nNRestarts=4\n",
+            "bad.service loaded failed failed Failed job\nmnt-pool.mount loaded failed failed /mnt/pool\n",
             '[{"unit":"backup.timer","activates":"backup.service","next":1760000000000000,"last":18446744073709551615}]',
         ]
         services, timers = collector.systemd("system", [])
-        self.assertEqual([s["state"] for s in services], ["stopped", "failed"])
+        self.assertEqual([(s["name"], s["state"]) for s in services],
+                         [("backup.service", "stopped"), ("bad.service", "failed"), ("mnt-pool.mount", "failed")])
         self.assertEqual(services[0]["result"], "success")
+        self.assertEqual(services[1]["restarts"], 4)
         self.assertEqual(timers[0]["next"], 1760000000)
         self.assertIsNone(timers[0]["last"])
 
@@ -128,6 +135,23 @@ class CollectorTests(unittest.TestCase):
         self.assertNotIn("private", json.dumps(jobs))
         self.assertNotIn("password", json.dumps(jobs))
 
+    @patch.multiple("homelab.collector", systemd=lambda scope, warnings: ([], []), docker=lambda warnings: [],
+                    cron=lambda warnings: [], disks=lambda warnings: [])
+    def test_snapshot_age_comes_from_dated_name_not_inherited_mtime(self):
+        # A btrfs snapshot keeps its source directory's timestamps.
+        today = time.strftime("%Y-%m-%d")
+        with tempfile.TemporaryDirectory() as dated, tempfile.TemporaryDirectory() as undated:
+            for base, names in ((dated, ("critical-2020-01-01", "critical-" + today)), (undated, ("weekly",))):
+                for name in names:
+                    Path(base, name).mkdir()
+                    os.utime(Path(base, name), (1_000_000, 1_000_000))
+            fresh, old = collector.collect({"backup_artifacts": [
+                {"name": "dated", "latest_dir": dated}, {"name": "undated", "latest_dir": undated}]})["backups"]
+        self.assertEqual(fresh["state"], "completed")
+        self.assertIn("critical-" + today, fresh["detail"])
+        self.assertEqual(fresh["last"], time.mktime(time.strptime(today, "%Y-%m-%d")))
+        self.assertEqual((old["state"], old["last"]), ("stale", 1_000_000))
+
 
 class EvidenceAndTopologyTests(unittest.TestCase):
     def test_evidence_redacts_secrets_while_preserving_paths(self):
@@ -184,6 +208,66 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(len(reopened.query("atlas", "services", "offsite-sync.service", "system")["events"]), 1)
             reopened.db.close()
 
+    def test_issues_cover_each_kind_once_and_ignore_units_that_have_not_run(self):
+        host = {"id": "atlas", "name": "Atlas", "online": False, "warnings": ["containers unavailable"],
+                "services": [{"name": "sync.service", "scope": "system", "kind": "systemd", "state": "failed", "result": "exit-code"},
+                             {"name": "web", "scope": "container", "kind": "docker", "state": "failed", "detail": "Up 1 hour (unhealthy)"},
+                             {"name": "idle.service", "scope": "system", "kind": "systemd", "state": "stopped"}],
+                "disks": [{"mount": "/data", "percent": 91, "available": 5 * 2**30}, {"mount": "/", "percent": 40}],
+                "backups": [{"name": "sync.service", "scope": "system", "state": "failed", "result": "exit-code"},
+                            {"name": "nightly.service", "scope": "system", "state": "unknown"},
+                            {"name": "marker", "scope": "artifact", "state": "unknown"},
+                            {"name": "mirror", "scope": "artifact", "state": "stale", "last": 1_000_000}]}
+        issues = find_issues([host])
+        self.assertEqual(sorted(i["title"] for i in issues.values()),
+                         ["/data is 91% full", "Host is unreachable", "Partial telemetry", "marker marker is missing or unreadable",
+                          "mirror is stale", "sync.service failed", "web is unhealthy"])
+        self.assertEqual(issues["atlas|hosts||containers unavailable"]["selection"]["name"], "atlas")
+
+    def test_pages_wait_for_grace_repeat_daily_and_retry_until_delivered(self):
+        bad = [{"id": "atlas", "name": "Atlas", "online": True,
+                "services": [{"name": "sync.service", "scope": "system", "kind": "systemd", "state": "failed",
+                              "result": "exit-code"}]}]
+        good = [{"id": "atlas", "name": "Atlas", "online": True, "services": []}]
+        with tempfile.TemporaryDirectory() as directory:
+            history = History(directory + "/history.sqlite3")
+            tracker = Issues(history, {"command": ["notify"], "link": "https://dash.example"})
+            with patch.object(Issues, "send", return_value=True) as send:
+                self.assertEqual(tracker.update(bad, now=1000)[0]["since"], 1000)
+                send.assert_not_called()                    # a blip shorter than the grace period never pages
+                tracker.update(bad, now=1200)
+                send.assert_called_once_with("Homelab alert:\n- Atlas: sync.service failed (exit-code)\nhttps://dash.example")
+                tracker.update(bad, now=1300)
+                self.assertEqual(send.call_count, 1)
+                reopened = Issues(history, {"command": ["notify"]})   # a restart neither forgets nor re-pages
+                self.assertEqual(reopened.update(bad, now=1400)[0]["since"], 1000)
+                self.assertEqual(send.call_count, 1)
+                reopened.update(bad, now=1200 + 86400)
+                send.assert_called_with("Still open (24h):\n- Atlas: sync.service failed (exit-code)")
+            with patch.object(Issues, "send", return_value=False) as send:
+                self.assertEqual(reopened.update(good, now=90000), [])
+            with patch.object(Issues, "send", return_value=True) as send:
+                reopened.update(good, now=90030)
+                send.assert_called_once_with("Recovered:\n- Atlas: sync.service failed")
+                reopened.update(good, now=90060)
+                self.assertEqual(send.call_count, 1)
+            history.db.close()
+
+    def test_repeated_restarts_are_an_issue_until_they_stop(self):
+        def hosts(restarts):
+            return [{"id": "atlas", "name": "Atlas", "online": True,
+                     "services": [{"name": "web", "scope": "container", "kind": "docker", "state": "running", "restarts": restarts}]}]
+        tracker = Issues()
+        self.assertEqual(tracker.update(hosts(7), now=1000), [])
+        self.assertEqual(tracker.update(hosts(8), now=1030), [])
+        self.assertEqual(tracker.update(hosts(10), now=1060)[0]["title"], "web keeps restarting")
+        self.assertEqual(tracker.update(hosts(10), now=1700), [])
+
+    def test_unit_waiting_to_restart_is_an_issue_however_slow_the_loop(self):
+        unit = {"name": "sync.service", "scope": "user", "kind": "systemd", "state": "running", "detail": "auto-restart", "restarts": 1}
+        found = find_issues([{"id": "atlas", "name": "Atlas", "online": True, "services": [unit, {**unit, "name": "ok.service", "detail": "running"}]}])
+        self.assertEqual([issue["title"] for issue in found.values()], ["sync.service keeps restarting"])
+
     @patch("homelab.server.collect_host")
     def test_remote_failure_preserves_last_success_and_marks_offline(self, collect):
         good = snapshot()["hosts"][0]
@@ -206,6 +290,68 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(host["online"])
         run.assert_not_called()
 
+
+class ActionTests(unittest.TestCase):
+    def store(self, history=None):
+        store = Store({"hosts": [{"id": "atlas", "local": True}], "actions": [
+            {"host": "atlas", "scope": "container", "names": ["web"], "verbs": ["restart", "start"]},
+            {"host": "atlas", "scope": "user", "names": ["sync.service"], "verbs": ["start"]}]}, history=history)
+        store.value["hosts"] = [{"id": "atlas", "name": "Atlas", "online": True, "services": [
+            {"name": "web", "scope": "container", "kind": "docker", "state": "running"},
+            {"name": "db", "scope": "container", "kind": "docker", "state": "running"},
+            {"name": "sync.service", "scope": "user", "kind": "systemd", "state": "stopped"}]}]
+        return store
+
+    @patch("homelab.actions.subprocess.run")
+    def test_only_allowlisted_verbs_run_and_only_when_they_apply(self, run):
+        run.return_value.returncode, run.return_value.stderr = 0, ""
+        with tempfile.TemporaryDirectory() as directory:
+            history = History(directory + "/history.sqlite3")
+            store = self.store(history)
+
+            def request(name, scope, verb):
+                return store.actions.request({"selection": {"host": "atlas", "name": name, "scope": scope}, "verb": verb}, "test")
+
+            self.assertEqual(request("web", "container", "restart"), {"ok": True, "detail": ""})
+            run.assert_called_once_with(["docker", "restart", "--", "web"], capture_output=True, text=True, timeout=120)
+            request("sync.service", "user", "start")
+            self.assertEqual(run.call_args.args[0], ["systemctl", "--user", "start", "--", "sync.service"])
+            for name, scope, verb, status in (("db", "container", "restart", 403), ("web", "container", "stop", 403),
+                                              ("web", "container", "start", 409), ("gone", "container", "restart", 403)):
+                with self.assertRaises(ActionError) as caught:
+                    request(name, scope, verb)
+                self.assertEqual(caught.exception.status, status)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(history.query("atlas", "services", "web", "container")["events"][0]["state"], "restart by test")
+            self.assertTrue(store.wake.is_set())
+            history.db.close()
+
+    def test_config_cannot_reach_remote_hosts_system_units_or_other_verbs(self):
+        for entry in ({"host": "vault", "scope": "container", "names": ["web"], "verbs": ["restart"]},
+                      {"host": "atlas", "scope": "system", "names": ["sync.service"], "verbs": ["restart"]},
+                      {"host": "atlas", "scope": "container", "names": ["web"], "verbs": ["rm"]}):
+            with self.assertRaises(ValueError):
+                Store({"hosts": [{"id": "atlas", "local": True}, {"id": "vault", "ssh": "vault"}], "actions": [entry]})
+
+    @patch("homelab.actions.subprocess.run")
+    def test_http_action_requires_the_dashboard_request_shape(self, run):
+        run.return_value.returncode, run.return_value.stderr = 0, ""
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.store()))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:" + str(server.server_port)
+        body = json.dumps({"selection": {"host": "atlas", "name": "web", "scope": "container"}, "verb": "restart"}).encode()
+        headers = {"Content-Type": "application/json", "Origin": base, "Cookie": "yagura_viewer=" + "a" * 64}
+        try:
+            with self.assertRaises(HTTPError) as caught:
+                urlopen(Request(base + "/api/action", data=body, headers=headers))
+            self.assertEqual(caught.exception.code, 403)
+            caught.exception.close()
+            run.assert_not_called()
+            with urlopen(Request(base + "/api/action", data=body, headers={**headers, "X-Yagura-Action": "1"})) as response:
+                self.assertEqual(json.load(response), {"ok": True, "detail": ""})
+        finally:
+            server.shutdown()
+            server.server_close()
 
 class HTTPAndSecurityTests(unittest.TestCase):
     @classmethod
@@ -244,30 +390,6 @@ class HTTPAndSecurityTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as caught:
             urlopen(self.base + "/api/detail?host=atlas&category=services&name=not-allowed.service&scope=system")
         self.assertEqual(caught.exception.code, 404)
-
-    def test_ask_supports_overview_and_stacks_in_demo_mode(self):
-        with urlopen(self.base + "/api/snapshot") as resp:
-            cookie = resp.headers["Set-Cookie"].split(";", 1)[0]
-        for sel in [
-            {"host": "all", "category": "overview", "name": "overview", "scope": ""},
-            {"host": "atlas", "category": "stacks", "name": "stack:atlas:media", "scope": "stack"},
-            {"host": "atlas", "category": "disks", "name": "/data", "scope": ""},
-        ]:
-            req = Request(
-                self.base + "/api/ask",
-                method="POST",
-                headers={
-                    "Content-Type": "application/json",
-                    "Origin": self.base,
-                    "X-Yagura-Ask": "1",
-                    "Cookie": cookie,
-                },
-                data=json.dumps({"selection": sel, "message": "Summarize this", "conversation": "11111111-1111-1111-1111-111111111111"}).encode(),
-            )
-            with urlopen(req) as out:
-                payload = json.load(out)
-                self.assertTrue(payload["demo"])
-                self.assertIn("Demo fixture:", payload["answer"])
 
     def test_non_web_files_and_post_are_not_exposed(self):
         for path, method, expected in [("/config.json", "GET", 404), ("/../homelab/server.py", "GET", 404),

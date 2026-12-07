@@ -21,7 +21,10 @@ from urllib.parse import urlsplit, parse_qs
 from .collector import collect, diagnostics, usage
 from .demo import snapshot as demo_snapshot
 from .history import History
-from .ask import Ask, AskError
+from .issues import Issues
+from .actions import Actions, ActionError
+from .agents import Agents
+from . import mcp
 from .evidence import inspect_evidence
 from .topology import build_topology
 
@@ -69,13 +72,16 @@ class Store:
         self.usage = {}
         self.usage_at = 0
         self.detail_slots = threading.BoundedSemaphore(4)
-        self.ask = Ask(self)
+        self.issues = Issues(history, config.get("notify"))
+        self.actions = Actions(self)
+        self.agents = Agents(self)
+        self.wake = threading.Event()
         initial_hosts = [{"id": h["id"], "name": h.get("name", h["id"]), "role": h.get("role", "Linux host"),
                           "online": False, "error": "First collection in progress",
                           "interfaces": [], "services": [], "schedules": [], "disks": [], "backups": [], "warnings": []}
                          for h in config.get("hosts", [])]
         self.value = {"demo": demo, "updatedAt": None, "refreshSeconds": config.get("refresh_seconds", 30),
-                      "hosts": initial_hosts,
+                      "hosts": initial_hosts, "issues": [],
                       "topology": build_topology(initial_hosts, config.get("topology", {}))}
 
     def update(self):
@@ -93,6 +99,8 @@ class Store:
                     for item in host.get(category, []):
                         name = item.get("name", item.get("mount"))
                         item["annotation"] = annotations.get(category, {}).get(name, annotations.get(name, {}))
+                        if category == "services" and self.actions.available(host["id"], item):
+                            item["actions"] = self.actions.available(host["id"], item)
                         if category == "backups":
                             item["storage"] = self.usage.get(host["id"], {}).get(item["name"])
                 old = previous.get(host["id"], {})
@@ -104,6 +112,7 @@ class Store:
                      "refreshSeconds": self.config.get("refresh_seconds", 30),
                      "hosts": hosts,
                      "topology": build_topology(hosts, self.config.get("topology", {}))}
+        value["issues"] = self.issues.update(value["hosts"])
         with self.lock:
             self.value = value
         if self.history and not self.demo:
@@ -179,6 +188,11 @@ class Store:
         params = {k: v[0] for k, v in query.items()}
         if params.get("category") != "services" or params.get("action", "context") not in ("context", "tree", "read", "search", "logs"):
             return None
+        if "start" in params:
+            # A query string carries text; the reader takes a line number.
+            if not re.fullmatch("[0-9]{1,6}", params["start"]):
+                return None
+            params["start"] = int(params["start"])
         with self.lock:
             host = next((h for h in self.value["hosts"] if h["id"] == params.get("host")), None)
             item = next((s for s in host["services"] if s["name"] == params.get("name") and s.get("scope", "") == params.get("scope", "")), None) if host else None
@@ -197,20 +211,30 @@ class Store:
         finally:
             self.detail_slots.release()
 
+    def changes(self, hours=24):
+        with self.lock:
+            hosts = self.value["hosts"]
+        names = {host["id"]: host.get("name", host["id"]) for host in hosts}
+        timed = {(host["id"], job.get("scope", ""), job.get("target")) for host in hosts for job in host.get("schedules", [])}
+        events = self.history.changes(time.time() - hours * 3600, timed) if self.history else []
+        return {"events": [{**event, "hostName": names.get(event["host"], event["host"])} for event in events]}
+
     def loop(self):
         while True:
             try:
                 self.update()
                 self.update_usage()
+                self.agents.expire()
             except Exception:
                 LOG.exception("Snapshot collection failed")
-            time.sleep(max(10, self.config.get("refresh_seconds", 30)))
+            self.wake.wait(max(10, self.config.get("refresh_seconds", 30)))
+            self.wake.clear()
 
     def read(self):
         with self.lock:
             value = dict(self.value)
         value["branding"] = {**json.loads((ROOT / "branding.json").read_text()), **self.config.get("branding", {})}
-        value["ask"] = {"enabled": self.ask.enabled, "demo": self.demo}
+        value["agents"] = self.agents.snapshot()
         return json.dumps(value).encode()
 
 
@@ -237,8 +261,56 @@ def handler_for(store):
             except (KeyError, ValueError, CookieError):
                 return None
 
+        def reply(self, status, data=None, headers=()):
+            payload = b"" if data is None else json.dumps(data).encode()
+            self.send_response(status)
+            for name, value in headers:
+                self.send_header(name, value)
+            if data is not None:
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def rpc(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if length > 65536:
+                return self.reply(413, mcp.failure(None, -32600, "Request is too large"))
+            try:
+                # Read before any refusal: a client still sending its body would get a broken pipe in place of the answer.
+                self.connection.settimeout(5)
+                body = self.rfile.read(max(length, 0))
+            except OSError:
+                body = b""
+            # No browser may call this, and a browser sends Origin with every POST.
+            if self.headers.get("Origin") is not None:
+                return self.reply(403, mcp.failure(None, -32600, "Requests with an Origin are refused"))
+            agent = store.agents.authenticate(self.headers.get("Authorization", ""))
+            if not agent:
+                return self.reply(401, mcp.failure(None, -32600, "A valid bearer token is required"), [("WWW-Authenticate", "Bearer")])
+            if self.headers.get("MCP-Protocol-Version", mcp.VERSIONS[0]) not in mcp.VERSIONS:
+                return self.reply(400, mcp.failure(None, -32600, "Unsupported protocol version"))
+            try:
+                message = json.loads(body)
+            except (ValueError, RecursionError):
+                return self.reply(400, mcp.failure(None, -32700, "Parse error"))
+            self.reply(*mcp.handle(store, *agent, message))
+
+        def do_DELETE(self):
+            if urlsplit(self.path).path == "/mcp":
+                self.reply(405, None, [("Allow", "POST")])
+            else:
+                self.send_error(501)
+
         def do_POST(self):
-            if self.path != "/api/ask":
+            if urlsplit(self.path).path == "/mcp":
+                return self.rpc()
+            routes = {"/api/action": lambda body: store.actions.request(body, "dashboard"),
+                      "/api/approval": store.agents.approval, "/api/agents": store.agents.pause}
+            if self.path not in routes:
                 self.send_error(501)
                 return
             status, data = 200, None
@@ -246,21 +318,23 @@ def handler_for(store):
                 origin = urlsplit(self.headers.get("Origin", ""))
                 if (origin.scheme not in ("http", "https") or origin.netloc != self.headers.get("Host")
                         or origin.path not in ("", "/") or origin.query or origin.fragment
-                        or self.headers.get("X-Yagura-Ask") != "1" or not self.viewer()
-                        or self.headers.get("Sec-Fetch-Site") == "cross-site"):
-                    raise AskError(403, "Reload before asking")
+                        or self.headers.get("X-Yagura-Action") != "1" or not self.viewer()
+                        or self.headers.get("Sec-Fetch-Site") == "cross-site"
+                        # The dashboard's own POSTs are never served on the Unix socket; agents there use /mcp.
+                        or not isinstance(self.client_address, tuple)):
+                    raise ActionError(403, "Reload and retry")
                 if self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
-                    raise AskError(415, "JSON is required")
+                    raise ActionError(415, "JSON is required")
                 length = int(self.headers.get("Content-Length", "0"))
                 if not 0 < length <= 12_000:
-                    raise AskError(413, "Question is too large")
+                    raise ActionError(413, "Request is too large")
                 self.connection.settimeout(5)
                 body = json.loads(self.rfile.read(length))
-                data = store.ask.reply(body, self.viewer())
-            except AskError as error:
+                data = routes[self.path](body)
+            except ActionError as error:
                 status, data = error.status, {"error": error.message}
-            except (ValueError, OSError):
-                status, data = 400, {"error": "Invalid question"}
+            except (ValueError, RecursionError, OSError):
+                status, data = 400, {"error": "Invalid request"}
             payload = json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -273,9 +347,15 @@ def handler_for(store):
 
         def do_GET(self):
             path = urlsplit(self.path).path
-            if path in ("/api/detail", "/api/evidence"):
+            if path == "/mcp":
+                return self.reply(405, None, [("Allow", "POST")])
+            if path in ("/api/detail", "/api/evidence", "/api/changes"):
                 query = parse_qs(urlsplit(self.path).query)
-                data = store.evidence(query) if path == "/api/evidence" else store.detail(query)
+                if path == "/api/changes":
+                    hours = query.get("hours", ["24"])[0]
+                    data = store.changes(int(hours)) if re.fullmatch("[0-9]{1,3}", hours) and 1 <= int(hours) <= 168 else None
+                else:
+                    data = store.evidence(query) if path == "/api/evidence" else store.detail(query)
                 if data is None:
                     self.send_error(404)
                     return
