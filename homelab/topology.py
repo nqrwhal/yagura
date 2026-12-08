@@ -1,8 +1,8 @@
 """Pure, config-driven infrastructure topology builder across four lanes.
 
 Turns raw host telemetry, container metadata, network links, storage mounts,
-and backup state into a unified graph suitable for interactive UI rendering
-and grounded Ask context. Contains no deployment-specific names or paths.
+and backup state into a unified graph suitable for interactive UI rendering.
+Contains no deployment-specific names or paths.
 """
 
 

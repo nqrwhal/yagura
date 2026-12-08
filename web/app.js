@@ -12,7 +12,7 @@ const esc = (value) =>
 const icons = {
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 6M20 4v7h-7"/>',
   search: '<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>',
-  ask: '<path d="M12 3a9 9 0 0 0-7.7 13.7L3 21l4.3-1.3A9 9 0 1 0 12 3Z"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 0c0 1.7-2.5 2-2.5 3.5"/><path d="M12 16h.01"/>',
+  triage: '<path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4l2-2Z"/><path d="M10 21h4"/>',
   topology: '<rect x="3" y="4" width="5" height="6" rx="1"/><rect x="10" y="9" width="5" height="6" rx="1"/><rect x="16" y="4" width="5" height="6" rx="1"/><rect x="16" y="14" width="5" height="6" rx="1"/><path d="M8 7h4v2m3 3h1m-1 0v5h1"/>',
   services: '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/>',
   storage: '<ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 4 16 4 16 0V6M4 12v6c0 4 16 4 16 0v-6"/>',
@@ -26,18 +26,18 @@ const icon = (name) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.services}</svg>`;
 
 $("refresh-icon").innerHTML = icon("refresh");
-$("ask-icon").innerHTML = icon("ask");
 $("search-icon").innerHTML = icon("search");
 $("topo-search-icon").innerHTML = icon("search");
 
 const views = {
+  triage: ["Triage", "Triage"],
   topology: ["Topology", "Infrastructure Map"],
   services: ["Services", "Stacks & Services"],
   storage: ["Storage", "Storage & Fabric"],
   backups: ["Backups", "Backups & Schedules"],
 };
 
-let currentView = "topology";
+let currentView = "triage";
 let snapshot = null;
 let kindFilter = "all";
 let showPlumbing = false;
@@ -46,7 +46,6 @@ let edgeFilter = "all";
 let selectedNodeId = null;
 let hoveredNodeId = null;
 let visibleRows = [];
-let attentionRows = [];
 let fetching = false;
 let brandName = "Yagura";
 let detailRequest = 0;
@@ -54,8 +53,12 @@ let connectionLost = false;
 let renderedLastKnown = false;
 let detailContext = null;
 let currentSelection = null;
-let askState = null;
 let drawFrame = 0;
+let changes; // undefined while loading, null when /api/changes does not answer
+let showAllChanges = false;
+let agentSwitch = { busy: false, note: "" };
+// Request id -> the owner's click on it and what came of it, kept while the triage view stays open.
+const decisions = new Map();
 
 const humanBytes = (n) => {
   if (!Number.isFinite(n)) return "—";
@@ -135,10 +138,15 @@ function usingLastKnown() {
   );
 }
 
+function pendingApprovals() {
+  return (snapshot?.agents?.pending || []).filter((r) => !decisions.get(r.id)?.settled);
+}
+
 function renderNavigation() {
   const topo = snapshot?.topology || {};
   const counts = snapshot
     ? {
+        triage: pendingApprovals().length || undefined,
         topology: topo.summary ? `${topo.summary.activeStacks}` : undefined,
         services: snapshot.hosts.reduce(
           (n, h) => n + h.services.filter((s) => !s.plumbing || showPlumbing).length,
@@ -160,7 +168,7 @@ function renderNavigation() {
         `<button class="nav-button ${currentView === key ? "active" : ""}" data-view="${key}" ${currentView === key ? 'aria-current="page"' : ""}>
           <span class="nav-icon">${icon(key)}</span>
           <span>${esc(label)}</span>
-          ${counts[key] !== undefined ? `<span class="nav-number">${counts[key]}</span>` : ""}
+          ${counts[key] === undefined ? "" : key === "triage" ? `<span class="nav-number nav-pending">${counts[key]}<span class="sr-only"> waiting for approval</span></span>` : `<span class="nav-number">${counts[key]}</span>`}
         </button>`,
     )
     .join("");
@@ -195,13 +203,17 @@ function renderStatusRibbon() {
   const hostsOk = s.hostsOnline === s.hostsTotal && !usingLastKnown();
   const linkCls = s.linkState === "failed" ? "danger-text" : s.linkState === "warning" ? "warning-text" : "positive";
   const storageAlerts = s.diskAlerts || 0;
-  const failedCount = s.failedCount || 0;
+  const pools = snapshot.hosts.reduce(
+    (n, h) => n + h.disks.filter((d) => !["/boot", "/boot/efi", "/overlay", "/mnt/factory"].includes(d.mount) || d.percent >= 85).length,
+    0,
+  );
+  const failedCount = snapshot.issues.length;
   const cards = [
     ["Hosts", `${s.hostsOnline ?? 0}<span>/ ${s.hostsTotal ?? 0}</span>`, hostsOk ? "All online" : "Check connectivity", "host", hostsOk ? "positive" : "warning-text", "topology"],
     ["Stacks & Containers", `${s.containersRunning ?? 0}<span>/ ${s.containersTotal ?? 0}</span>`, `${s.activeStacks ?? 0} active · ${s.dormantStacks ?? 0} dormant`, "docker", "positive", "services"],
     ["10GbE Fabric", s.linkState === "running" ? "UP" : (s.linkState || "—").toUpperCase(), s.linkSummary || "Direct storage", "link", linkCls, "storage"],
-    ["Storage Pools", `${storageAlerts}`, storageAlerts ? `${storageAlerts} disk ≥85%` : "All pools healthy", "storage", storageAlerts ? "warning-text" : "positive", "storage"],
-    ["Backups & Alerts", `${s.backupsHealthy ?? 0}<span>/ ${s.backupsTotal ?? 0}</span>`, failedCount ? `${failedCount} alert${failedCount > 1 ? "s" : ""}` : "All pipelines clear", "backups", failedCount ? "danger-text" : "positive", "backups"],
+    ["Storage Pools", `${pools - storageAlerts}<span>/ ${pools}</span>`, storageAlerts ? `${storageAlerts} disk ≥85%` : "All pools healthy", "storage", storageAlerts ? "warning-text" : "positive", "storage"],
+    ["Backups & Alerts", `${s.backupsHealthy ?? 0}<span>/ ${s.backupsTotal ?? 0}</span>`, failedCount ? `${failedCount} open issue${failedCount > 1 ? "s" : ""}` : "No open issues", "backups", failedCount ? "danger-text" : "positive", "backups"],
   ];
   $("status-ribbon").innerHTML = cards
     .map(
@@ -335,7 +347,7 @@ function renderTopology() {
           const badgesHtml = (n.badges || []).length
             ? `<div class="topo-badges">${n.badges
                 .slice(0, 4)
-                .map((b) => `<span class="badge ${esc(b.kind)}">${esc(b.label)}</span>`)
+                .map((b) => `<span class="badge ${esc(b.kind)}">${b.kind === "port" ? linkWords(n, b.label) : esc(b.label)}</span>`)
                 .join("")}</div>`
             : "";
 
@@ -343,7 +355,7 @@ function renderTopology() {
             <div class="topo-node-top">
               <div>
                 <div class="topo-node-title">${esc(n.label)}</div>
-                <div class="topo-node-sub">${esc(n.subtitle)}</div>
+                <div class="topo-node-sub">${n.nodeType === "ingress" ? linkWords(n, n.subtitle) : esc(n.subtitle)}</div>
               </div>
               ${pill(n.state)}
             </div>
@@ -451,35 +463,221 @@ function drawTopologyEdges() {
   svg.replaceChildren(frag);
 }
 
-function renderAttention() {
-  const issues = [];
-  for (const h of snapshot.hosts) {
-    if (!h.online) issues.push([h.name, h.collectedAt ? "Last known " + date(h.collectedAt) : "Offline", h.name, "failed", h, "hosts"]);
-    for (const s of h.services.filter((s) => s.state === "failed")) {
-      issues.push([s.name, s.result || s.detail, h.name, "failed", { ...s, hostId: h.id }, "services"]);
-    }
-    for (const d of h.disks.filter((d) => d.percent >= 85)) {
-      issues.push([`${d.mount} · ${d.percent}%`, `${humanBytes(d.available)} free`, h.name, "warning", { ...d, hostId: h.id }, "disks"]);
-    }
-    for (const b of h.backups.filter((b) => (!b.plumbing || b.state === "failed") && ["failed", "stale", "unknown"].includes(b.state))) {
-      issues.push([b.name, `${b.state} · ${b.detail || ""}`, h.name, b.state === "failed" ? "failed" : "warning", { ...b, hostId: h.id }, "backups"]);
-    }
-    for (const w of h.warnings) issues.push(["Partial Telemetry", w, h.name, "warning", h, "hosts"]);
+const rendered = {};
+// Writing the same markup again on every refresh would drop focus, a text selection or a tap in progress.
+function setHtml(id, html) {
+  if (rendered[id] === html) return;
+  rendered[id] = html;
+  $(id).innerHTML = html;
+}
+
+const openAttrs = (sel) =>
+  `data-open-host="${esc(sel.host)}" data-open-category="${esc(sel.category)}" data-open-name="${esc(sel.name)}" data-open-scope="${esc(sel.scope || "")}"`;
+
+// One line of a triage list that opens the inspector. Every argument but sel is escaped HTML.
+const triageRow = (sel, lead, title, detail, aside) =>
+  `<button class="attention-row" ${openAttrs(sel)}>${lead}<span class="attention-copy"><strong>${title}</strong>${detail ? `<span>${detail}</span>` : ""}</span> <span class="attention-host">${aside}</span></button>`;
+
+function renderApprovals() {
+  const pending = snapshot.agents?.pending || [];
+  // A decided request stays, with its result, after the snapshot has dropped it, until it would have expired.
+  for (const [id, decision] of decisions) {
+    const expires = timeValue(decision.request.expiresAt);
+    if (!decision.busy && expires && expires < Date.now()) decisions.delete(id);
   }
+  const decided = [...decisions.values()].map((d) => d.request).filter((r) => !pending.some((p) => p.id === r.id));
+  const requests = [...pending, ...decided];
+  $("approvals").hidden = currentView !== "triage" || !requests.length;
+  const waiting = pendingApprovals().length;
+  setHtml(
+    "approvals",
+    `<div class="section-heading"><h2>${waiting ? "Waiting for your approval" : "Agent requests"} <span class="count">${waiting || ""}</span></h2></div>
+    <div class="approval-list">${requests
+      .map((r) => {
+        const decision = decisions.get(r.id);
+        const sel = r.selection || {};
+        const host = snapshot.hosts.find((h) => h.id === sel.host);
+        const left = ((timeValue(r.expiresAt)?.getTime() ?? NaN) - Date.now()) / 1000;
+        const expiry = left <= 0 ? "expired" : left < 60 ? "expires in under a minute" : left ? `expires ${ago(r.expiresAt)}` : "";
+        // The server decides whether a request can still be answered; this clock only labels it.
+        const buttons = pending.includes(r) && !decision?.settled;
+        return `<article class="approval">
+          <div class="approval-copy">
+            <h3>${esc(r.agent)} asks to ${esc(r.verb)} <button class="name-button" ${openAttrs({ ...sel, category: "services" })}>${esc(sel.name)}</button></h3>
+            <p class="section-note">${esc([host?.name || sel.host, r.action, `asked ${ago(r.requestedAt)}`, expiry].filter(Boolean).join(" · "))}</p>
+            <blockquote class="approval-reason"><span class="section-note">Reason given by ${esc(r.agent)}</span>${esc(r.reason)}</blockquote>
+            ${decision ? `<p class="${decision.failed ? "detail-error" : "section-note"}" role="status">${esc(decision.text)}</p>` : ""}
+          </div>
+          ${
+            buttons
+              ? `<div class="approval-actions">${[["true", "Approve", "button button-accent"], ["false", "Deny", "button"]]
+                  .map(([approve, label, cls]) => `<button class="${cls}" data-approval="${esc(r.id)}" data-approve="${approve}" ${decision?.busy ? "disabled" : ""}>${label}</button>`)
+                  .join("")}</div>`
+              : ""
+          }
+        </article>`;
+      })
+      .join("")}</div>`,
+  );
+}
+
+async function decide(id, approve) {
+  const request = (snapshot.agents?.pending || []).find((r) => r.id === id);
+  if (!request || decisions.get(id)?.busy) return;
+  const decision = { request, busy: true, text: approve ? "Approving…" : "Denying…" };
+  decisions.set(id, decision);
+  renderApprovals();
+  try {
+    const response = await fetch("/api/approval", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Yagura-Action": "1" },
+      body: JSON.stringify({ id, approve }),
+      signal: AbortSignal.timeout(130000),
+    });
+    const result = await response.json();
+    decision.settled = response.ok && result.ok === true;
+    decision.text = !response.ok
+      ? result.error || "Server returned " + response.status
+      : [decision.settled ? (approve ? "Approved" : "Denied") : `${approve ? "Approve" : "Deny"} failed`, result.detail].filter(Boolean).join(": ");
+  } catch {
+    decision.text = "The dashboard did not answer";
+  }
+  decision.busy = false;
+  decision.failed = !decision.settled;
+  render();
+  refresh();
+}
+
+function renderAttention() {
+  const issues = snapshot.issues;
+  $("attention-section").hidden = !issues.length;
   $("attention-count").textContent = String(issues.length);
-  attentionRows = issues;
-  $("attention").innerHTML = issues.length
-    ? issues
-        .map(
-          ([title, desc, host, level], i) =>
-            `<div class="attention-row" role="button" tabindex="0" data-detail-index="${i}">
-              <span class="attention-symbol ${level}" aria-hidden="true">!</span>
-              <div class="attention-copy"><strong>${esc(title)}</strong><p>${esc(desc)}</p></div>
-              <span class="attention-host">${esc(host)} ↗</span>
-            </div>`,
-        )
-        .join("")
-    : '<div class="all-good">✓ All hosts, storage pools, links, and scheduled backups report healthy telemetry</div>';
+  setHtml(
+    "attention",
+    issues
+      .map((issue) =>
+        triageRow(
+          issue.selection,
+          `<span class="attention-symbol ${esc(issue.level)}" aria-hidden="true">!</span>`,
+          esc(issue.title),
+          esc([issue.detail, "opened " + ago(issue.since)].filter(Boolean).join(" · ")),
+          `${esc(issue.hostName)} ↗`,
+        ),
+      )
+      .join(""),
+  );
+}
+
+function renderAgentSwitch() {
+  const paused = Boolean(snapshot.agents?.paused);
+  setHtml(
+    "agent-switch",
+    `<div class="attention-copy">
+      <strong>Agent actions ${pill(paused ? "warning" : "running", paused ? "Paused" : "Allowed")}</strong>
+      <span>${paused ? "Every action an agent asks for is refused until you switch this off." : "Agents can run the actions the allowlist gives them, or ask you for approval."}</span>
+      ${agentSwitch.note ? `<p class="detail-error" role="status">${esc(agentSwitch.note)}</p>` : ""}
+    </div>
+    <button id="pause-agents" class="button button-toggle" aria-pressed="${paused}" ${agentSwitch.busy ? "disabled" : ""}>Pause agent actions</button>`,
+  );
+}
+
+async function pauseAgents(paused) {
+  agentSwitch = { busy: true, note: "" };
+  renderAgentSwitch();
+  let note = "";
+  try {
+    const response = await fetch("/api/agents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Yagura-Action": "1" },
+      body: JSON.stringify({ paused }),
+      signal: AbortSignal.timeout(12000),
+    });
+    const result = await response.json();
+    if (response.ok) snapshot.agents = { ...snapshot.agents, paused: result.paused };
+    else note = `Not changed: ${result.error || "server returned " + response.status}`;
+  } catch {
+    note = "Not changed: the dashboard did not answer";
+  }
+  agentSwitch = { busy: false, note };
+  renderAgentSwitch();
+}
+
+async function loadChanges() {
+  try {
+    const response = await fetch("/api/changes?hours=24", { cache: "no-store", signal: AbortSignal.timeout(12000) });
+    if (!response.ok) throw new Error("Server returned " + response.status);
+    const data = await response.json();
+    if (!Array.isArray(data.events)) throw new Error("Invalid changes");
+    changes = data.events;
+  } catch {
+    changes = null;
+  }
+  if (snapshot && currentView === "triage") renderChanges();
+}
+
+function renderChanges() {
+  $("changes-count").textContent = changes ? String(changes.length) : "";
+  if (!changes?.length) {
+    setHtml(
+      "changes",
+      changes === null
+        ? '<p class="detail-error">Changes are unavailable.</p>'
+        : `<p class="section-note">${changes ? "Nothing changed." : "Loading…"}</p>`,
+    );
+    return;
+  }
+  const shown = showAllChanges ? changes : changes.slice(0, 12);
+  setHtml(
+    "changes",
+    `<div class="attention-list">${shown
+      .map((e) => {
+        const tone = { online: "running", offline: "failed" }[e.state];
+        return triageRow(
+          e,
+          "",
+          `${esc(e.category === "hosts" ? e.hostName || e.name : e.name)} ${pill(tone || e.state, tone && e.state)}`,
+          esc(e.detail || ""),
+          `<span title="${esc(date(e.time))}">${esc(e.hostName || e.host)} · ${esc(ago(e.time))}</span>`,
+        );
+      })
+      .join("")}</div>${
+      shown.length < changes.length ? `<button id="changes-more" class="button button-ghost">Show all ${changes.length}</button>` : ""
+    }`,
+  );
+}
+
+function renderTriageBackups() {
+  const order = { failed: 0, stale: 1, unknown: 2 };
+  const rows = snapshot.hosts
+    .flatMap((h) => h.backups.filter((b) => !b.plumbing || b.state === "failed").map((b) => ({ backup: b, host: h })))
+    .sort((a, b) => (order[a.backup.state] ?? 3) - (order[b.backup.state] ?? 3));
+  $("backups-count").textContent = String(rows.length);
+  const list = rows
+    .map(({ backup: b, host }) => {
+      // A marker file is written on success. A unit reports its last exit, a success only while it is "completed".
+      const last = !timeValue(b.last)
+        ? "no run recorded"
+        : `${b.scope === "artifact" || b.state === "completed" ? "succeeded" : "last ran"} ${ago(b.last)}`;
+      const next = timeValue(host.schedules.find((s) => s.target === b.name && s.scope === b.scope)?.next);
+      return triageRow(
+        { host: host.id, category: "backups", name: b.name, scope: b.scope },
+        "",
+        `${esc(b.name)} ${pill(b.state)}`,
+        "",
+        `<span title="${esc(date(b.last))}">${esc([host.name, last, next > Date.now() ? `next ${ago(next)}` : ""].filter(Boolean).join(" · "))}</span>`,
+      );
+    })
+    .join("");
+  setHtml("triage-backups", list ? `<div class="attention-list">${list}</div>` : '<p class="section-note">No backups are tracked.</p>');
+}
+
+function renderTriage() {
+  renderAttention();
+  // An empty issue list says nothing while the snapshot is stale or was never collected.
+  $("triage-clear").hidden = snapshot.issues.length > 0 || !$("approvals").hidden || usingLastKnown();
+  renderAgentSwitch();
+  renderChanges();
+  renderTriageBackups();
 }
 
 function selectedHosts() {
@@ -494,7 +692,7 @@ function rowsFor(category) {
 }
 
 function renderInventory() {
-  if (!snapshot || currentView === "topology") return;
+  if (!snapshot || currentView === "triage" || currentView === "topology") return;
   const catMap = { services: "services", storage: "disks", backups: "backups" };
   const key = catMap[currentView] || "services";
   const titles = {
@@ -554,7 +752,7 @@ function renderInventory() {
       ? `<table><thead><tr><th>Service</th><th>Host</th><th>Status</th><th>Stack / Scope</th><th>Ports &amp; Detail</th></tr></thead><tbody>${rows
           .map((r, i) => {
             const stackLbl = r.project ? `<span class="badge">${esc(r.project)}</span>` : esc(r.scope + " systemd");
-            const portsHtml = (r.ports || []).slice(0, 2).map((p) => `<span class="badge port">${esc(_shortPort(p))}</span>`).join(" ");
+            const portsHtml = (r.ports || []).slice(0, 2).map((p) => `<span class="badge port">${linked(portUrl(r.hostId, p), esc(_shortPort(p)))}</span>`).join(" ");
             return `<tr>
               <td class="name"><button class="name-button" data-detail="${i}"><span class="type-icon">${icon(r.kind)}</span><span>${esc(r.name)}</span></button></td>
               <td class="mono">${esc(r.host)}</td>
@@ -624,21 +822,71 @@ function _shortPort(p) {
   return ":" + String(p).split("->", 1)[0].split(":").pop();
 }
 
+const linked = (url, html) =>
+  url ? `<a class="ext" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${html}</a>` : html;
+
+// The snapshot has no address for a host. The one this browser is known to reach is the name the
+// dashboard was loaded from, when that is the host's own name.
+function hostAddress(hostId) {
+  const name = String(snapshot.hosts.find((h) => h.id === hostId)?.hostname || "").toLowerCase();
+  const page = location.hostname.toLowerCase();
+  return name && (page === name || page.startsWith(name + ".")) ? location.hostname : null;
+}
+
+// A published port reads "8080->80/tcp", "127.0.0.1:9000->9000/tcp" or "tailnet:8080->80/tcp".
+// Loopback and other single-address binds get no link; a tailnet bind only when loaded over the tailnet.
+function portUrl(hostId, port) {
+  const bind = /^(?:(.*):)?(\d+)->\d+\/tcp$/.exec(port);
+  const address = hostAddress(hostId);
+  if (!bind || !address || (bind[1] && !(bind[1] === "tailnet" && address.endsWith(".ts.net")))) return null;
+  return `http://${address}:${bind[2]}/`;
+}
+
+// A ":8096" label has lost how the port is bound, so look the port up among the host's containers.
+function publishedUrl(hostId, label) {
+  const host = snapshot.hosts.find((h) => h.id === hostId);
+  for (const service of host?.services || []) {
+    for (const port of service.ports || []) if (_shortPort(port) === label) return portUrl(hostId, port);
+  }
+  return null;
+}
+
+const DOMAIN = /^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i;
+
+// Port badges and ingress endpoints are short free text. An ingress's text is the owner's own, such
+// as ":8443 -> app (127.0.0.1:8080)" or "app.example.org -> proxy". A word that is a domain name
+// links to it over https. A ":port" word links to that port under the ingress's domain when its
+// subtitle is one, and otherwise to the port as a container publishes it on the node's host.
+function linkWords(node, text) {
+  const domain = node.nodeType === "ingress" && DOMAIN.test(node.subtitle) ? node.subtitle : null;
+  const words = String(text ?? "")
+    .split(/(\s+)/)
+    .map((word) => {
+      const url = DOMAIN.test(word)
+        ? `https://${word}/`
+        : !/^:\d+$/.test(word)
+          ? null
+          : domain
+            ? `https://${domain}${word}/`
+            : publishedUrl(node.host, word);
+      return linked(url, esc(word));
+    });
+  // One element, so that a badge, which lays its children out in a row, wraps the text as text.
+  return `<span>${words.join("")}</span>`;
+}
+
 function render() {
   if (!snapshot) return;
   renderNavigation();
   renderSidebarHosts();
   renderStatusRibbon();
-  if (currentView === "topology") {
-    renderTopology();
-    renderAttention();
-  } else {
-    renderInventory();
-  }
+  renderApprovals();
+  if (currentView === "triage") renderTriage();
+  else if (currentView === "topology") renderTopology();
+  else renderInventory();
   const brand = snapshot.branding || {};
   brandName = brand.name || "Yagura";
   $("wordmark").textContent = brand.wordmark || brandName.toLowerCase();
-  $("global-ask").hidden = !snapshot.ask?.enabled;
   $("mode").hidden = !snapshot.demo;
   $("mode").textContent = snapshot.demo ? "Demo" : "";
   document.title = `${brandName} · ${views[currentView][0]}`;
@@ -665,11 +913,16 @@ function renderFreshness() {
 
 function changeView(view) {
   if (!views[view]) return;
+  if (view !== "triage") {
+    for (const [id, decision] of decisions) if (!decision.busy) decisions.delete(id);
+  }
   currentView = view;
   $("page-title").textContent = views[view][1];
+  $("view-triage").hidden = view !== "triage";
   $("view-topology").hidden = view !== "topology";
-  $("view-inventory").hidden = view === "topology";
+  $("view-inventory").hidden = view === "triage" || view === "topology";
   render();
+  if (view === "triage") loadChanges();
 }
 
 async function refresh() {
@@ -690,6 +943,7 @@ async function refresh() {
     if (snapshot.hosts.some((h) => h.id === selected)) $("host-filter").value = selected;
     $("error").hidden = true;
     render();
+    if (currentView === "triage") loadChanges();
   } catch {
     connectionLost = true;
     $("error").hidden = false;
@@ -701,9 +955,8 @@ async function refresh() {
   }
 }
 
-/* Inspector & Evidence & Ask */
+/* Inspector & Evidence */
 function closeInspector() {
-  resetAsk();
   detailRequest++;
   detailContext = null;
   currentSelection = null;
@@ -728,29 +981,14 @@ function plot(samples) {
 }
 
 async function openInspector(sel, initialTab = "summary") {
-  resetAsk();
   detailContext = null;
   currentSelection = sel;
   const reqId = ++detailRequest;
   $("inspector").hidden = false;
   $("inspector-kind").textContent = sel.category === "stacks" ? (sel.scope || "stack") : sel.category;
-  $("inspector-title").textContent = sel.label || sel.name || "Overview";
-  $("inspector-sub").textContent = sel.host === "all" ? "Fleet-wide topology & state" : `${sel.host} · ${sel.scope || sel.category}`;
+  $("inspector-title").textContent = sel.label || sel.name;
+  $("inspector-sub").textContent = `${sel.host} · ${sel.scope || sel.category}`;
   $("inspector-body").innerHTML = '<div class="detail-loading" role="status">Loading…</div>';
-
-  if (sel.category === "overview") {
-    const sum = snapshot?.topology?.summary || {};
-    const summaryHtml = detailsList([
-      ["Hosts Online", `${sum.hostsOnline ?? 0} / ${sum.hostsTotal ?? 0}`],
-      ["Active Stacks", `${sum.activeStacks ?? 0} (+${sum.dormantStacks ?? 0} dormant)`],
-      ["Containers", `${sum.containersRunning ?? 0} / ${sum.containersTotal ?? 0} running`],
-      ["Fabric Link", sum.linkSummary],
-      ["Backups", `${sum.backupsHealthy ?? 0} / ${sum.backupsTotal ?? 0} healthy`],
-      ["Alerts", String(sum.failedCount ?? 0)],
-    ]);
-    renderInspectorTabs(sel, summaryHtml, "", "", initialTab);
-    return;
-  }
 
   try {
     const query = new URLSearchParams({ host: sel.host, category: sel.category, name: sel.name, scope: sel.scope || "" });
@@ -774,7 +1012,7 @@ async function openInspector(sel, initialTab = "summary") {
       summaryHtml += detailsList(entries);
       if (item.endpoints?.length) {
         summaryHtml += `<div class="inspector-section"><h3>Endpoints</h3><div class="chip-list">${item.endpoints
-          .map((e) => `<span class="badge">${esc(typeof e === "string" ? e : `${e.hostName}:${e.interface} (${e.address || "—"}) · ${e.telemetry?.operstate || "?"}`)}</span>`)
+          .map((e) => `<span class="badge">${typeof e === "string" ? linkWords(item, e) : esc(`${e.hostName}:${e.interface} (${e.address || "—"}) · ${e.telemetry?.operstate || "?"}`)}</span>`)
           .join("")}</div></div>`;
       }
       if (item.members?.length) {
@@ -810,7 +1048,6 @@ async function openInspector(sel, initialTab = "summary") {
         ["Compose Project", item.project],
         ["Network Mode", item.networkMode],
         ["Networks", (item.networks || []).join(", ")],
-        ["Ports", (item.ports || []).join(", ")],
         ["Result", item.result],
         ["Detail", item.detail],
         ["Mount", item.mount],
@@ -819,7 +1056,17 @@ async function openInspector(sel, initialTab = "summary") {
         ["Last", item.last ? date(item.last) : item.lastExit ? date(item.lastExit) : null],
         ["Collected", date(data.collectedAt)],
       ];
+      if (item.actions?.length) {
+        summaryHtml += `<div class="inspector-section"><h3>Actions</h3><div class="chip-list">${item.actions
+          .map((verb) => `<button class="button" data-action-verb="${esc(verb)}">${esc(verb[0].toUpperCase() + verb.slice(1))}</button>`)
+          .join("")}</div><p id="action-result" class="section-note" role="status"></p></div>`;
+      }
       summaryHtml += detailsList(entries);
+      if (item.ports?.length) {
+        summaryHtml += `<div class="inspector-section"><h3>Published Ports</h3><div class="chip-list">${item.ports
+          .map((p) => `<span class="badge">${linked(portUrl(sel.host, p), esc(p))}</span>`)
+          .join("")}</div></div>`;
+      }
       if (item.mounts?.length) {
         summaryHtml += `<div class="inspector-section"><h3>Mounts (${item.mounts.length})</h3><div class="chip-list">${item.mounts
           .map((m) => `<span class="badge">${esc(m.source)} → ${esc(m.destination)} (${m.rw ? "rw" : "ro"})</span>`)
@@ -859,15 +1106,37 @@ async function openInspector(sel, initialTab = "summary") {
   }
 }
 
+async function runAction(sel, verb) {
+  if (!confirm(`${verb[0].toUpperCase() + verb.slice(1)} ${sel.name}?`)) return;
+  for (const button of $("inspector-body").querySelectorAll("[data-action-verb]")) button.disabled = true;
+  $("action-result").textContent = `${verb} in progress…`;
+  let text;
+  try {
+    const response = await fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Yagura-Action": "1" },
+      body: JSON.stringify({ selection: { host: sel.host, name: sel.name, scope: sel.scope }, verb }),
+      signal: AbortSignal.timeout(130000),
+    });
+    const result = await response.json();
+    text = !response.ok ? result.error : result.ok ? `${verb} succeeded` : `${verb} failed: ${result.detail}`;
+  } catch {
+    text = "The dashboard did not answer";
+  }
+  // The server collects again right after an action; give it a moment before redrawing.
+  await new Promise((resolve) => setTimeout(resolve, 4000));
+  await refresh();
+  if (currentSelection !== sel) return;
+  await openInspector(sel);
+  if ($("action-result")) $("action-result").textContent = text;
+}
+
 function renderInspectorTabs(sel, summaryHtml, runtimeHtml, evidenceMode, initialTab) {
   const showEvidence = sel.category === "services";
-  const showRuntime = sel.category !== "overview";
-  const showAsk = Boolean(snapshot?.ask?.enabled);
   const tabs = [
     ["summary", "Summary"],
     ...(showEvidence ? [["evidence", "Logs & Source"]] : []),
-    ...(showRuntime ? [["runtime", "Runtime & History"]] : []),
-    ...(showAsk ? [["ask", "Ask"]] : []),
+    ["runtime", "Runtime & History"],
   ];
 
   const tabBtns = tabs
@@ -881,11 +1150,9 @@ function renderInspectorTabs(sel, summaryHtml, runtimeHtml, evidenceMode, initia
     <div class="detail-tabs" role="tablist">${tabBtns}</div>
     <div id="panel-summary" data-detail-panel="summary" ${initialTab !== "summary" ? "hidden" : ""}>${summaryHtml}</div>
     ${showEvidence ? `<div id="panel-evidence" data-detail-panel="evidence" ${initialTab !== "evidence" ? "hidden" : ""}><div class="detail-loading">Open tab to load logs and compose/source excerpts…</div></div>` : ""}
-    ${showRuntime ? `<div id="panel-runtime" data-detail-panel="runtime" ${initialTab !== "runtime" ? "hidden" : ""}>${runtimeHtml}</div>` : ""}
-    ${showAsk ? `<div id="panel-ask" data-detail-panel="ask" ${initialTab !== "ask" ? "hidden" : ""}></div>` : ""}
+    <div id="panel-runtime" data-detail-panel="runtime" ${initialTab !== "runtime" ? "hidden" : ""}>${runtimeHtml}</div>
   `;
 
-  if (showAsk) mountAsk(sel);
   if (initialTab === "evidence" && showEvidence) loadEvidence(sel);
 }
 
@@ -935,209 +1202,6 @@ async function loadEvidence(sel, action = "context", path = "") {
   }
 }
 
-function starterPromptsFor(sel) {
-  if (sel.category === "overview") {
-    return [
-      "Summarize overall fleet health, 10GbE link status, and any backup risks.",
-      "Which stacks depend on the NAS storage volumes?",
-      "Where is data backed up off-site and locally?",
-    ];
-  }
-  if (sel.category === "stacks") {
-    return [
-      "Explain how this stack's components, ports, and storage fit together.",
-      "Are there any recent errors or unhealthy containers in this stack?",
-      "What happens if the NAS or 10GbE link drops for this stack?",
-    ];
-  }
-  if (sel.category === "disks") {
-    return [
-      "Which containers and backups write to this filesystem?",
-      "Is this pool's current capacity or tier placement healthy?",
-      "How is data on this volume backed up or snapshotted?",
-    ];
-  }
-  return [
-    "Explain what this container/service does, its networking, and storage mounts.",
-    "Check recent logs and runtime state — is anything failing or misconfigured?",
-    "How is its state backed up or protected?",
-  ];
-}
-
-function resetAsk() {
-  askState?.controller?.abort();
-  askState = null;
-}
-
-function mountAsk(selection) {
-  const panel = $("panel-ask");
-  if (!panel) return;
-  askState = {
-    selection: { host: selection.host, category: selection.category, name: selection.name, scope: selection.scope || "" },
-    conversation: crypto.randomUUID(),
-    busy: false,
-    controller: null,
-  };
-  const starters = starterPromptsFor(askState.selection)
-    .map((p) => `<button type="button" class="ask-chip" data-ask-prompt="${esc(p)}">${esc(p)}</button>`)
-    .join("");
-  panel.innerHTML = `
-    <div class="ask-starters">${starters}</div>
-    <div id="ask-transcript" class="ask-transcript" role="log" aria-label="Ask conversation"></div>
-    <form id="ask-form" class="ask-form">
-      <textarea id="ask-question" rows="2" maxlength="2000" required placeholder="Ask about configuration, logs, mounts, networking, or health…" aria-label="Question"></textarea>
-      <button id="ask-send" class="button button-accent" type="submit">Ask</button>
-    </form>
-  `;
-  $("ask-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    const msg = $("ask-question").value.trim();
-    if (msg && !askState?.busy) {
-      $("ask-question").value = "";
-      submitAsk(msg);
-    }
-  });
-  $("ask-question").addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      if (!askState?.busy) $("ask-form").requestSubmit();
-    }
-  });
-}
-
-function renderSafeProse(container, text) {
-  const blocks = String(text || "").split(/\n{2,}/);
-  for (const block of blocks) {
-    const lines = block.split("\n").filter((l) => l.trim().length > 0);
-    if (lines.length && lines.every((l) => /^\s*[-*•]\s+/.test(l))) {
-      const ul = document.createElement("ul");
-      for (const l of lines) {
-        const li = document.createElement("li");
-        appendInlineCode(li, l.replace(/^\s*[-*•]\s+/, ""));
-        ul.append(li);
-      }
-      container.append(ul);
-    } else {
-      const p = document.createElement("p");
-      appendInlineCode(p, block);
-      container.append(p);
-    }
-  }
-}
-
-function appendInlineCode(parent, text) {
-  const parts = String(text).split(/(`[^`\n]+`)/g);
-  for (const part of parts) {
-    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
-      const code = document.createElement("code");
-      code.textContent = part.slice(1, -1);
-      parent.append(code);
-    } else {
-      parent.append(document.createTextNode(part));
-    }
-  }
-}
-
-async function submitAsk(message) {
-  const state = askState;
-  if (!state || state.busy) return;
-  state.busy = true;
-  state.controller = new AbortController();
-  $("ask-send").disabled = true;
-  const transcript = $("ask-transcript");
-
-  const qEl = document.createElement("p");
-  qEl.className = "ask-question";
-  qEl.textContent = message;
-  transcript.append(qEl);
-
-  const article = document.createElement("article");
-  article.className = "ask-answer";
-  const status = document.createElement("p");
-  status.className = "section-note";
-  status.textContent = "Inspecting telemetry, logs, and config…";
-  article.append(status);
-  transcript.append(article);
-  article.scrollIntoView({ block: "nearest" });
-
-  try {
-    const resp = await fetch("/api/ask", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Yagura-Ask": "1" },
-      body: JSON.stringify({ selection: state.selection, message, conversation: state.conversation }),
-      signal: AbortSignal.any([state.controller.signal, AbortSignal.timeout(135000)]),
-    });
-    const result = await resp.json();
-    if (askState !== state) return;
-    if (!resp.ok) throw new Error(result.error || "Ask unavailable");
-
-    article.replaceChildren();
-    const prose = document.createElement("div");
-    prose.className = "ask-answer-body";
-    renderSafeProse(prose, result.answer);
-    article.append(prose);
-
-    for (const [label, values] of [["Unknowns", result.unknowns], ["Next Checks", result.nextChecks]]) {
-      if (!values?.length) continue;
-      const h3 = document.createElement("h3");
-      const ul = document.createElement("ul");
-      h3.textContent = label;
-      for (const v of values) {
-        const li = document.createElement("li");
-        appendInlineCode(li, v);
-        ul.append(li);
-      }
-      article.append(h3, ul);
-    }
-
-    const sources = document.createElement("div");
-    sources.className = "ask-sources";
-    for (const src of result.sources || []) {
-      if (src.excerpt?.lines?.length) {
-        const details = document.createElement("details");
-        details.className = "ask-evidence";
-        const sum = document.createElement("summary");
-        sum.className = "ask-source";
-        sum.textContent = src.label;
-        const pre = document.createElement("pre");
-        const code = document.createElement("code");
-        code.textContent = src.excerpt.lines.map((l) => `${l.number}  ${l.text}`).join("\n");
-        pre.append(code);
-        details.append(sum, pre);
-        sources.append(details);
-        continue;
-      }
-      const btn = document.createElement("button");
-      btn.className = "ask-source";
-      btn.type = "button";
-      btn.textContent = src.label;
-      btn.addEventListener("click", async () => {
-        if (src.selection && src.selection.category !== "overview") {
-          await openInspector(src.selection, src.view === "logs" || src.view === "source" ? "evidence" : src.view === "runtime" || src.view === "history" ? "runtime" : "summary");
-        }
-      });
-      sources.append(btn);
-    }
-    const age = document.createElement("span");
-    age.className = "section-note";
-    age.textContent = [result.demo ? "Demo" : result.stale ? "Last known" : "", ago(result.collectedAt)].filter(Boolean).join(" · ");
-    sources.append(age);
-    article.append(sources);
-  } catch (err) {
-    if (askState !== state || err.name === "AbortError") return;
-    article.replaceChildren();
-    const errEl = document.createElement("p");
-    errEl.className = "detail-error";
-    errEl.textContent = err.name === "TimeoutError" ? "Request timed out" : err.message;
-    article.append(errEl);
-  } finally {
-    if (askState === state) {
-      state.busy = false;
-      $("ask-send").disabled = false;
-    }
-  }
-}
-
 /* Events */
 $("navigation").addEventListener("click", (e) => {
   const b = e.target.closest("[data-view]");
@@ -1152,10 +1216,6 @@ $("status-ribbon").addEventListener("click", (e) => {
 $("sidebar-hosts").addEventListener("click", (e) => {
   const b = e.target.closest("[data-host-inspect]");
   if (b) openInspector({ host: b.dataset.hostInspect, category: "hosts", name: b.dataset.hostInspect, scope: "", label: b.dataset.hostInspect });
-});
-
-$("global-ask").addEventListener("click", () => {
-  openInspector({ host: "all", category: "overview", name: "overview", scope: "", label: "Fleet Overview" }, "ask");
 });
 
 $("refresh").addEventListener("click", refresh);
@@ -1183,6 +1243,7 @@ $("topo-clear").addEventListener("click", () => {
 });
 
 $("topology-columns").addEventListener("click", (e) => {
+  if (e.target.closest("a")) return;
   const memberBtn = e.target.closest("[data-member-name]");
   if (memberBtn) {
     e.stopPropagation();
@@ -1237,14 +1298,19 @@ function updateHighlightClasses() {
   scheduleDrawEdges();
 }
 
-$("attention").addEventListener("click", (e) => {
-  const row = e.target.closest("[data-detail-index]");
-  if (!row) return;
-  const item = attentionRows[Number(row.dataset.detailIndex)];
-  if (!item) return;
-  const obj = item[4];
-  openInspector({ host: obj.hostId || obj.id, category: item[5], name: obj.name || obj.mount || obj.id, scope: obj.scope || "" });
-});
+for (const id of ["approvals", "view-triage"]) {
+  $(id).addEventListener("click", (e) => {
+    const open = e.target.closest("[data-open-name]")?.dataset;
+    const approval = e.target.closest("[data-approval]")?.dataset;
+    if (open) openInspector({ host: open.openHost, category: open.openCategory, name: open.openName, scope: open.openScope, label: open.openName });
+    else if (approval) decide(approval.approval, approval.approve === "true");
+    else if (e.target.closest("#pause-agents")) pauseAgents(!snapshot.agents?.paused);
+    else if (e.target.closest("#changes-more")) {
+      showAllChanges = true;
+      renderChanges();
+    }
+  });
+}
 
 for (const id of ["search", "host-filter", "status-filter"]) {
   $(id).addEventListener(id === "search" ? "input" : "change", renderInventory);
@@ -1289,13 +1355,12 @@ $("inspector-body").addEventListener("click", (e) => {
       p.hidden = p.dataset.detailPanel !== panelName;
     }
     if (panelName === "evidence" && currentSelection) loadEvidence(currentSelection);
-    if (panelName === "ask" && $("ask-question")) $("ask-question").focus();
     return;
   }
 
-  const starter = e.target.closest("[data-ask-prompt]");
-  if (starter && !askState?.busy) {
-    submitAsk(starter.dataset.askPrompt);
+  const action = e.target.closest("[data-action-verb]");
+  if (action && currentSelection) {
+    runAction(currentSelection, action.dataset.actionVerb);
     return;
   }
 

@@ -4,6 +4,7 @@ Only allowlisted, read-only commands are executed. No container environment,
 unit command lines, logs, credentials, or cron arguments leave the host.
 """
 import base64
+import datetime
 import glob
 import json
 import os
@@ -59,6 +60,8 @@ SENSITIVE_MOUNT_RE = re.compile(
 )
 IGNORED_MOUNT_DESTS = {"/etc/localtime", "/etc/hosts", "/etc/resolv.conf", "/etc/hostname", "/run/dbus"}
 IFACE_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+# A snapshot name such as "data-2026-01-31" or "data-2026-01-31_0430".
+NAME_TIME_RE = re.compile(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?:[T_ -](\d{2})[:-]?(\d{2}))?")
 
 
 def is_plumbing(name, kind, scope="", state="running"):
@@ -104,7 +107,7 @@ def service_state(active, sub, result="success"):
 
 def systemd(scope, warnings):
     prefix = ["systemctl"] + (["--user"] if scope == "user" else [])
-    props = "Id,Description,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveEnterTimestamp"
+    props = "Id,Description,ActiveState,SubState,UnitFileState,Result,ExecMainStatus,ExecMainExitTimestamp,ActiveEnterTimestamp,NRestarts"
     output = run(prefix + ["show", "--all", "--type=service", "--no-pager", "--property=" + props],
                  warnings, scope + " services")
     services = []
@@ -123,7 +126,17 @@ def systemd(scope, warnings):
                          "exitCode": item.get("ExecMainStatus", ""),
                          "lastExit": item.get("ExecMainExitTimestamp", ""),
                          "since": item.get("ActiveEnterTimestamp", ""),
+                         "restarts": int(item.get("NRestarts") or 0),
                          "plumbing": is_plumbing(name, "systemd", scope, state)})
+    # A failed mount, timer or socket matters as much as a failed service.
+    for line in run(prefix + ["list-units", "--failed", "--no-legend", "--plain", "--no-pager"],
+                    warnings, scope + " failed units").splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and not fields[0].endswith(".service"):
+            services.append({"name": fields[0], "description": "Failed " + fields[0].rsplit(".", 1)[-1] + " unit",
+                             "kind": "systemd", "scope": scope, "state": "failed", "detail": fields[3],
+                             "enabled": "unknown", "result": fields[3], "exitCode": "", "lastExit": "", "since": "",
+                             "restarts": 0, "plumbing": False})
     raw = run(prefix + ["list-timers", "--all", "--output=json", "--no-pager"], warnings, scope + " timers")
     timers = []
     try:
@@ -313,6 +326,21 @@ def cron(warnings):
     return jobs
 
 
+def name_time(name):
+    """Local time embedded in a snapshot name, or None.
+
+    A btrfs snapshot keeps its source directory's timestamps, so its mtime says
+    when the source last changed, not when the snapshot was taken.
+    """
+    match = NAME_TIME_RE.search(name)
+    if not match:
+        return None
+    try:
+        return datetime.datetime(*(int(part or 0) for part in match.groups())).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def collect_interfaces(names):
     result = []
     for iface in names or []:
@@ -384,13 +412,13 @@ def collect(options=None):
                         if prefix and not entry.name.startswith(prefix):
                             continue
                         try:
-                            candidates.append((entry.stat().st_mtime, entry.name))
+                            candidates.append((name_time(entry.name) or entry.stat().st_mtime, entry.name))
                         except OSError:
                             continue
                 if candidates:
-                    mtime, latest_name = max(candidates)
-                    item["last"] = mtime
-                    item["state"] = "completed" if time.time() - mtime < max_age else "stale"
+                    taken, latest_name = max(candidates)
+                    item["last"] = taken
+                    item["state"] = "completed" if time.time() - taken < max_age else "stale"
                     item["detail"] = f"Latest snapshot: {latest_name} · restore integrity not verified"
                 else:
                     item["detail"] = "No matching snapshot entries found"

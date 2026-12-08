@@ -28,7 +28,7 @@
       <div class="shell-main">
         <header class="topbar">
           <div class="topbar-title">
-            <h1 id="page-title">Infrastructure Map</h1>
+            <h1 id="page-title">Triage</h1>
             <div class="status-line">
               <span id="connection-dot" class="status-dot neutral"></span>
               <span id="connection-text" role="status">Connecting</span>
@@ -38,9 +38,6 @@
             </div>
           </div>
           <div class="topbar-actions">
-            <button id="global-ask" class="button button-accent" hidden>
-              <span id="ask-icon"></span><span>Ask Yagura</span>
-            </button>
             <button id="refresh" class="button">
               <span id="refresh-icon"></span><span>Refresh</span>
             </button>
@@ -49,9 +46,35 @@
 
         <main id="main" tabindex="-1">
           <div id="error" class="error-banner" role="alert" hidden></div>
+          <section id="approvals" class="approvals" aria-label="Agent requests waiting for approval" hidden></section>
           <section id="status-ribbon" class="status-ribbon" aria-label="Fleet summary"></section>
 
-          <section id="view-topology" class="view-section">
+          <section id="view-triage" class="view-section triage">
+            <p id="triage-clear" class="triage-clear" hidden>✓ No open issues, nothing waiting for approval.</p>
+            <section id="attention-section" hidden>
+              <div class="section-heading">
+                <h2>Open issues <span id="attention-count" class="count"></span></h2>
+              </div>
+              <div id="attention" class="attention-list"></div>
+            </section>
+            <div id="agent-switch" class="agent-switch"></div>
+            <div class="triage-columns">
+              <section>
+                <div class="section-heading">
+                  <h2>Changes in the last 24 hours <span id="changes-count" class="count"></span></h2>
+                </div>
+                <div id="changes"></div>
+              </section>
+              <section>
+                <div class="section-heading">
+                  <h2>Backups <span id="backups-count" class="count"></span></h2>
+                </div>
+                <div id="triage-backups"></div>
+              </section>
+            </div>
+          </section>
+
+          <section id="view-topology" class="view-section" hidden>
             <div class="toolbar topo-toolbar">
               <label class="search">
                 <span aria-hidden="true" id="topo-search-icon"></span>
@@ -72,13 +95,6 @@
               <svg id="topology-svg" class="topology-svg" aria-hidden="true"></svg>
               <div id="topology-columns" class="topology-columns"></div>
             </div>
-
-            <section id="attention-section" class="attention-strip">
-              <div class="section-heading">
-                <h2>Health &amp; Alerts <span id="attention-count" class="count"></span></h2>
-              </div>
-              <div id="attention" class="attention-list"></div>
-            </section>
           </section>
 
           <section id="view-inventory" class="view-section" hidden>
